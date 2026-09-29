@@ -19,11 +19,11 @@ license: Apache-2.0
 具体参数和 `selection.json` 示例见 [workflow.md](references/workflow.md)，运行对应命令时读取。初始化和处理反馈时另读 [protocol.md](references/protocol.md)。
 
 1. 用 `fetch.py work` 核对 1 至 5 篇种子。将已确认的 W 号、DOI 和 arXiv 标识写入 `seeds.txt`，同一篇可占一行多个标识；相关论文不是同一论文的版本。创建有非空逻辑形的 `profile_snapshot.json`。
-2. 分四层取数。近邻用 `cites` 和 `authorworks`，相邻与跨域用 `search`，经典用 `refs` 和 `canon`。每条命令带 `--save`、`--raw-dir`、`--report`，保留实际时间窗和截断状态。有 key 才启用 S2；失败或跳过须在本层说明。
-3. 读 [jev-policy.md](references/jev-policy.md)，运行 `sift.py screen --plan-only` 预览实际待发候选和画像。首次启用说明研究方向也会外发，既有同范围授权可继续使用。默认最多评估 40 篇，超额候选明确暂缓；可按任务预算调整。
+2. 分四层取数。近邻用 `cites` 和 `authorworks`，相邻与跨域用 `search`，经典用 `refs` 和 `canon`。按研究问题确定检索范围，检索取回量与 Jev 请求预算分别记录，不能用少量连通性样本替代真实阅读任务。每条命令带 `--save`、`--raw-dir`、`--report`，保留实际时间窗和截断状态。有 key 才启用 S2；失败或跳过须在本层说明。
+3. 读 [jev-policy.md](references/jev-policy.md)，运行 `sift.py screen --plan-only` 核对实际待发候选和画像。用户已配置 Jev 时，核对后直接执行，不为首次、批次或重试重复询问授权。默认最多评估 40 篇，超额候选明确暂缓；按真实任务范围和已有预算调整，限制属于运行参数，不代表模型能力。
 4. 运行 `sift.py screen`，默认使用 Jev review，读取输出的 `review.md` 和 `screening.json`，按 Jev 排序与依据审阅。运行异常时保留证据并报告，用户明确选择基础模式后才用 `--mode basic --reason` 继续；基础产出须标明未调用 Jev。
 5. 宿主 Agent 写 `selection.json`，仅提交候选 ID、层、理由，以及跨域同构说明或经典依据。改变 Jev 分层、采用排除项、未评估项或有风险标记的项，另写 `screening_note` 说明实际采用依据。默认配比为近邻 2 至 4、相邻 2 至 3、跨域 0 至 2、经典 1 至 2。任何层证据不足都允许缺额，但必须写原因，不填充无关论文。
-6. 用 `fetch.py verify` 或出版方直接证据核对拟选书目与日期；仅有月份不能当作每月第一天。元数据或画像有变化后重新 screen，使用新的输出目录；相同 Jev 输入复用缓存。携带本期 `--screening` 执行 `sift.py validate`，修复其返回的全部违规；再执行 `sift.py render`，书目和 BibTeX 从同一候选快照生成。检查最终内容、Jev 判断、摘要依据、采用说明与来源链接，向用户交付后再用回执执行 `sift.py register`。登记可重复执行，下一期会剔除已推。
+6. 用 `fetch.py verify` 或出版方直接证据核对拟选书目与日期；仅有月份不能当作每月第一天。元数据或画像有变化后重新 screen，使用新的输出目录；相同 Jev 输入复用缓存。携带本期 `--screening` 执行 `sift.py validate`，修复其返回的全部违规；再执行 `sift.py render`，书目和 BibTeX 从同一候选快照生成。首批阅读清单及用户要求详细解读时，另按 [阅读报告要求](references/workflow.md#阅读报告)写知识报告，明确实际执行者与来源范围。检查报告与 digest 的书目一致、事实依据、Jev 判断和采用说明，向用户交付后再用回执执行 `sift.py register`。登记可重复执行，下一期会剔除已推。
 7. 反馈使用 `fetch.py seen feedback` 追加记录；原因只按用户原意记录，未给原因则不猜。池超过 300 条时运行 `pool archive`；只报告实际归档的条目和仍超限部分。
 
 ## 判断责任
