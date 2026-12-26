@@ -388,5 +388,41 @@ class JevRankTests(unittest.TestCase):
         self.assertEqual(len(run["deferred"]), 3)
 
 
+    def test_multi_provider_routing_gemini_adaptation_and_snapshot_prefix_matching(self):
+        with patch.dict(os.environ, {"OPENROUTER_API_KEY": "or-test"}, clear=True):
+            cfg = jev_rank.load_config(Path("/nonexistent/env"))
+            self.assertEqual(cfg["provider"], "openrouter")
+            self.assertEqual(cfg["model"], "liquid/d1.3-ultra")
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "gem-test"}, clear=True):
+            cfg = jev_rank.load_config(Path("/nonexistent/env"))
+            self.assertEqual(cfg["provider"], "gemini")
+            self.assertEqual(cfg["model"], "gemini-decision-2")
+        self.assertTrue(jev_rank._model_matches("liquid/d1.3-ultra", "liquid/d1.3-ultra-20261130"))
+        self.assertFalse(jev_rank._model_matches("gemini-decision-1", "gemini-decision-10"))
+        sample = json.loads((Path(__file__).resolve().parent / "fixtures/jev_candidates.json").read_text(encoding="utf-8"))[0]
+        card = jev_rank.public_candidate_card(sample)
+        qs = jev_rank.questions_for(PROFILE, card)
+        or_body = jev_rank._adapt_questions("openrouter", {"note": "x"}, qs)
+        self.assertIsInstance(or_body["questions"]["negative_conflict"]["instructions"], str)
+        gem_body = jev_rank._adapt_questions("gemini", {"note": "x"}, qs)
+        self.assertIn("input", gem_body)
+        self.assertNotIn("criteria", gem_body["questions"]["negative_conflict"])
+        # Gemini omitting top-level "model" is filled transparently with model_echoed=False
+        class FakeResp:
+            def __init__(self, payload): self._b = json.dumps(payload).encode()
+            def read(self): return self._b
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+        captured = {}
+        def fake_open(req, timeout=40):
+            captured["headers"] = dict(req.header_items())
+            return FakeResp({"answers": {"q": {"type": "noul", "noul": 0.1}}, "usage": {"total_input_tokens": 12}})
+        cli = jev_rank.JevClient({"provider": "gemini", "api_base": "https://generativelanguage.googleapis.com/v1beta/decisions", "api_key": "k", "model": "gemini-decision-2"}, opener=fake_open)
+        payload, meta = cli.evaluate({"note": "hi"}, {"q": {"type": "noul", "instructions": "test?"}})
+        self.assertEqual(payload["model"], "gemini-decision-2")
+        self.assertFalse(meta["model_echoed"])
+        self.assertEqual(captured["headers"].get("X-goog-api-key"), "k")
+
+
 if __name__ == "__main__":
     unittest.main()

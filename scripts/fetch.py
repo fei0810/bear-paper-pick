@@ -416,7 +416,10 @@ def enrich_pool(path, paper_ids=None, *, use_s2=True):
     need_abs = {d for it in targets if (d := doi_key(it.get("doi"))) and d.startswith("10.")
                 and (not (it.get("abstract") or "").strip() or str(it.get("abstract_language") or "").strip().lower() != "en")}
     is_pre = lambda it, d: str(it.get("type") or "").lower() in {"preprint", "posted-content"} or d.startswith(PREPRINT_DOI_PREFIXES)
-    rel_dois = target_dois if paper_ids else [d for d in target_dois if d in need_abs or any(is_pre(it, d) for it in doi_items.get(d, ()))]
+    rel_dois = target_dois if paper_ids else [
+        d for d in target_dois
+        if d in need_abs or any(is_pre(it, d) or not it.get("relation_checked") for it in doi_items.get(d, ()))
+    ]
 
     s2_abs = {}
     if need_abs and use_s2:
@@ -463,6 +466,8 @@ def enrich_pool(path, paper_ids=None, *, use_s2=True):
                         tdoi = doi_key(entry.get("id"))
                         if tdoi and tdoi.startswith("10.") and tdoi != rdoi:
                             edges.append((rdoi, rk, tdoi, "crossref"))
+        for d in chunk:
+            for it in doi_items.get(d, ()): it["relation_checked"] = True
 
     cr_preprint_linked = {src for src, rk, _, _ in edges if rk == "is-preprint-of"}
     for d in rel_dois:
@@ -567,6 +572,22 @@ def bibtex_escape(value):
     return "".join(replacements.get(c, c) for c in str(value))
 
 
+def preprint_upgrade_matches(pool, seen):
+    """Detect formal/published candidates whose version_links match an already-seen preprint."""
+    seen_keys = {k for e in (seen or ()) for k in identity_keys(e)}
+    if not seen_keys: return []
+    matches = []
+    for it in (pool or ()):
+        if not isinstance(it, dict) or (identity_keys(it) & seen_keys): continue
+        for lk in (it.get("version_links") or ()):
+            if not isinstance(lk, dict) or lk.get("relation") not in {"has-preprint", "is-version-of"}: continue
+            tdoi = doi_key(lk.get("doi"))
+            if tdoi and (identity_keys(tdoi) & seen_keys):
+                matches.append((it.get("id"), it.get("title") or "", tdoi, lk.get("source") or "relation"))
+                break
+    return matches
+
+
 def bibtex_record(r, year_override=None, used_keys=None):
     year = year_override or r.get("year") or ""
     authors = r.get("authors") or []
@@ -579,10 +600,11 @@ def bibtex_record(r, year_override=None, used_keys=None):
         suffix += 1
         key = f"{base}{chr(96 + suffix)}" if suffix <= 26 else f"{base}{suffix}"
     used_keys.add(key)
-    entry_type = "misc" if r.get("type") in {"preprint", "report", "dataset"} else "article"
+    rtype = str(r.get("type") or "").lower()
+    entry_type = "misc" if rtype in {"preprint", "report", "dataset"} else ("inproceedings" if rtype in {"proceedings-article", "conference-paper"} else "article")
     fields = [("title", r["title"]), ("author", " and ".join(authors)), ("year", year), ("doi", r.get("doi"))]
     if r.get("venue"):
-        fields.append(("journal", r["venue"]))
+        fields.append(("booktitle" if entry_type == "inproceedings" else "journal", r["venue"]))
     url = f"https://doi.org/{doi_key(r['doi'])}" if r.get("doi") else r.get("pdf")
     if url:
         fields.append(("url", url))
@@ -599,33 +621,37 @@ def bibtex(w, year_override=None, used_keys=None):
     return bibtex_record(record(w, "-"), year_override, used_keys)
 
 
-def archive_pool(path, maximum=300, dry_run=False):
+def archive_pool(path, maximum=300, dry_run=False, exclude_ids=None):
     """Archive only the documented low-value candidates; never silently discard the rest."""
     with locked(path):
-        _archive_pool_unlocked(path, maximum, dry_run)
+        _archive_pool_unlocked(path, maximum, dry_run, exclude_ids)
 
-def _archive_pool_unlocked(path, maximum, dry_run=False):
+def _archive_pool_unlocked(path, maximum, dry_run=False, exclude_ids=None):
     candidates = load_list(path, "candidates.json")
     if len(candidates) <= maximum:
         print(f"# 候选池 {len(candidates)}，未超过 {maximum}，无需归档")
         return
     directory = os.path.dirname(path) or "."
     seen_ids = {e.get("id") for e in load_list(os.path.join(directory, "seen.json"), "seen.json")}
+    excl = set(exclude_ids or ())
 
     def priority(item):
         year = item.get("year")
         year = year if isinstance(year, int) else 9999
-        channel = str(item.get("channel") or "")
+        channels = [str(c or "") for c in (item.get("channels") or [item.get("channel")])]
+        all_search = bool(channels) and all(c.startswith("search:") for c in channels)
         if item.get("id") in seen_ids:
             return (0, year, str(item.get("id") or ""))
-        if channel.startswith("search:") and year < 2015:
+        if item.get("id") in excl:
             return (1, year, str(item.get("id") or ""))
-        if channel.startswith("search:"):
+        if all_search and year < 2015:
             return (2, year, str(item.get("id") or ""))
-        return (3, year, str(item.get("id") or ""))
+        if all_search:
+            return (3, year, str(item.get("id") or ""))
+        return (4, year, str(item.get("id") or ""))
 
     need = len(candidates) - maximum
-    eligible = [item for item in sorted(candidates, key=priority) if priority(item)[0] < 3]
+    eligible = [item for item in sorted(candidates, key=priority) if priority(item)[0] < 4]
     archived = eligible[:need]
     archived_ids = {id(item) for item in archived}
     kept = [item for item in candidates if id(item) not in archived_ids]
@@ -694,7 +720,7 @@ def main():
     args = sys.argv[1:]
     if not args or "-h" in args or "--help" in args: print(__doc__); return
     cmd, rest = args[0], args[1:]
-    valid_flags = {"--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--note", "--noabstract", "--verbose", "--force", "--dry-run", "--no-s2"}
+    valid_flags = {"--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--note", "--exclude-from", "--noabstract", "--verbose", "--force", "--dry-run", "--no-s2"}
     unknown = [x for x in rest if x.startswith("--") and x not in valid_flags]
     if unknown: raise UsageError("未知参数：" + ", ".join(unknown))
     def opt(n, d=None):
@@ -708,7 +734,7 @@ def main():
         except (TypeError, ValueError): raise UsageError(f"{n} 需要整数，收到 {value!r}") from None
     def words():
         out, skip_next = [], False
-        val_flags = ("--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--note")
+        val_flags = ("--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--note", "--exclude-from")
         for a in rest:
             if skip_next: skip_next = False; continue
             if a in val_flags: skip_next = True; continue
@@ -923,11 +949,17 @@ def main():
                 print(bibtex(get(f"{BASE}/works/{identifier}"), yv, used_keys))
         elif cmd == "pool":
             if len(rest) < 2 or rest[0] != "archive":
-                raise UsageError("用法: pool archive <candidates.json> [--max N] [--dry-run]")
+                raise UsageError("用法: pool archive <candidates.json> [--max N] [--exclude-from screening.json] [--dry-run]")
             maximum = int_opt("--max", "300")
             if maximum < 1:
                 raise UsageError("--max 必须为正整数")
-            archive_pool(rest[1], maximum, dry_run="--dry-run" in rest)
+            excl_ids = None
+            ef = opt("--exclude-from")
+            if ef:
+                pkt = json.loads(Path(ef).read_text(encoding="utf-8"))
+                recs = ((pkt.get("jev_run") or {}).get("records") or []) + (pkt.get("carryover_records") or [])
+                excl_ids = {r.get("candidate_id") for r in recs if isinstance(r, dict) and ((r.get("answers") or {}).get("layer") or {}).get("choice") == "exclude"}
+            archive_pool(rest[1], maximum, dry_run="--dry-run" in rest, exclude_ids=excl_ids)
         elif cmd == "seen":
             need = {"init": 2, "list": 2, "add": 4, "feedback": 4}
             if not rest or rest[0] not in need or len(rest) < need[rest[0]]:

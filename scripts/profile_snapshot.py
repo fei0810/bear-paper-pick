@@ -67,6 +67,18 @@ def validate_profile(profile):
             maximum = policy["max_per_seed"]
             if not isinstance(maximum, int) or isinstance(maximum, bool) or maximum < 1:
                 raise ValueError("selection_policy.max_per_seed 须为正整数")
+        if policy.get("lookback_days") is not None:
+            lb = policy["lookback_days"]
+            if not isinstance(lb, int) or isinstance(lb, bool) or not 0 <= lb <= 90:
+                raise ValueError("selection_policy.lookback_days 须为 0 至 90 的整数")
+    recipes = profile.get("search_recipes")
+    if recipes is not None:
+        if not isinstance(recipes, dict) or set(recipes) - {"queries", "author_ids"}:
+            raise ValueError("search_recipes 只允许 queries 与 author_ids")
+        for rkey in ("queries", "author_ids"):
+            vals = recipes.get(rkey, [])
+            if not isinstance(vals, list) or not all(isinstance(v, str) and v.strip() for v in vals):
+                raise ValueError(f"search_recipes.{rkey} 须为非空字符串数组")
     return profile
 
 
@@ -103,9 +115,16 @@ def main(argv=None):
     upd.add_argument("--recent-since", help="更新近邻/相邻时间窗起点：YYYY-MM-DD")
     upd.add_argument("--clear-recent-since", action="store_true", help="清除 recent_since 时间窗限制")
     upd.add_argument("--max-per-seed", type=int, help="更新同种子施引入选上限")
+    upd.add_argument("--lookback-days", type=int, help="周更重叠回看天数（建议 7-14）")
     upd.add_argument("--add-seed", action="append", default=[], help="追加种子 ID")
+    upd.add_argument("--remove-seed", action="append", default=[], help="移除种子 ID")
     upd.add_argument("--axis", action="append", default=[], help="新增或按 ID 更新正画像轴：ID=英文说明")
     upd.add_argument("--negative-axis", action="append", default=[], help="新增或按 ID 更新负画像轴：ID=英文说明")
+    upd.add_argument("--remove-axis", action="append", default=[], help="按 ID 移除正/负画像轴")
+    upd.add_argument("--add-query", action="append", default=[], help="持久化检索式")
+    upd.add_argument("--remove-query", action="append", default=[], help="移除已保存检索式")
+    upd.add_argument("--add-author", action="append", default=[], help="持久化关注作者 ID")
+    upd.add_argument("--remove-author", action="append", default=[], help="移除关注作者 ID")
     upd.add_argument("--logical-form", help="更新逻辑形说明")
     upd.add_argument("--layer-target", action="append", default=[], help="更新配比：core=2-4")
     args = parser.parse_args(argv)
@@ -140,12 +159,25 @@ def main(argv=None):
             for seed in args.add_seed:
                 if seed.strip() and seed.strip() not in profile["seed_ids"]:
                     profile["seed_ids"].append(seed.strip())
+            if args.remove_seed:
+                rm_s = {s.strip() for s in args.remove_seed}
+                profile["seed_ids"] = [s for s in profile["seed_ids"] if s not in rm_s]
             for key, raw_list in (("positive_axes", args.axis), ("negative_axes", args.negative_axis)):
                 by_axis = {a["id"]: idx for idx, a in enumerate(profile[key])}
                 for raw in raw_list:
                     parsed = parse_axis(raw)
                     if parsed["id"] in by_axis: profile[key][by_axis[parsed["id"]]] = parsed
                     else: by_axis[parsed["id"]] = len(profile[key]); profile[key].append(parsed)
+                if args.remove_axis:
+                    rm_a = {a.strip() for a in args.remove_axis}
+                    profile[key] = [a for a in profile[key] if a["id"] not in rm_a]
+            if args.add_query or args.remove_query or args.add_author or args.remove_author:
+                recipes = dict(profile.get("search_recipes") or {})
+                for rkey, adds, rms in (("queries", args.add_query, args.remove_query), ("author_ids", args.add_author, args.remove_author)):
+                    cur = list(dict.fromkeys([*recipes.get(rkey, []), *(x.strip() for x in adds if x.strip())]))
+                    rm_set = {x.strip() for x in rms}
+                    recipes[rkey] = [x for x in cur if x not in rm_set]
+                profile["search_recipes"] = recipes
             if args.logical_form is not None:
                 profile["logical_form"] = args.logical_form.strip()
             for item in args.layer_target:
@@ -155,6 +187,7 @@ def main(argv=None):
             if args.clear_recent_since: policy.pop("recent_since", None)
             if args.recent_since: policy["recent_since"] = args.recent_since.strip()
             if args.max_per_seed is not None: policy["max_per_seed"] = args.max_per_seed
+            if args.lookback_days is not None: policy["lookback_days"] = args.lookback_days
             if policy: profile["selection_policy"] = policy
             else: profile.pop("selection_policy", None)
             validate_profile(profile)

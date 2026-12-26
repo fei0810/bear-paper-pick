@@ -160,7 +160,7 @@ def validate_packet(packet, pool, profile, *, selected_ids=None):
                 errors.append(f"{item_id}: Jev 答案无效")
                 continue
             problems = jev_rank.answer_problems(answers, questions)
-            if record.get("response_model") != model:
+            if not jev_rank._model_matches(model, record.get("response_model")):
                 problems.append("response_model_mismatch")
             decision = jev_rank.decision_from(answers, problems, run["configuration"].get("min_confidence"))
             if record.get("problems") != problems or record.get("decision") != decision:
@@ -270,10 +270,18 @@ def review_markdown(packet, pool=None, *, seeds=None, seen=None):
                 last = fb_list[-1]
                 icon = "👍" if last.get("value") == "up" else "👎"
                 note = f" — {last['note']}" if last.get("note") else ""
-                fb_rows.append(f"- {icon} {entry.get('id')}：{entry.get('title') or ''}{note}")
+                fb_rows.append((str(last.get("date") or entry.get("date") or ""), f"- {icon} {entry.get('id')}：{entry.get('title') or ''}{note}"))
         if fb_rows:
-            text.extend(["## 历史反馈参考（仅作审阅参考，未自动改写画像）", "", *fb_rows[-10:], ""])
+            fb_rows.sort(key=lambda pair: pair[0])
+            text.extend(["## 历史反馈参考（按日期排序，仅作审阅参考，未自动改写画像）", "", *(row for _, row in fb_rows[-10:]), ""])
     pool_map = {p["id"]: p for p in pool if isinstance(p, dict) and p.get("id")} if pool else {}
+    if pool_map and seen:
+        upgrades = fetch.preprint_upgrade_matches(pool, seen)
+        if upgrades:
+            text.extend(["## 往期已读预印本正式发表提醒（勿重复占用核心推荐名额）", ""])
+            for pid, ptitle, tdoi, src in upgrades:
+                text.append(f"- {pid}：{ptitle}（关联已读预印本 {tdoi}，依据 {src}）")
+            text.append("")
     if pool_map:
         _, groups, external = in_pool_version_groups(pool)
         if groups or external:
@@ -288,6 +296,20 @@ def review_markdown(packet, pool=None, *, seeds=None, seen=None):
     if packet["mode"] == "jev":
         record_map = records(packet)
         pool_by_id = pool_map or None
+        recs_all = [*packet["jev_run"]["records"], *(packet.get("carryover_records") or ())]
+        by_layer = {}
+        for rec in recs_all:
+            if not rec.get("problems"):
+                lc = ((rec.get("answers") or {}).get("layer") or {}).get("choice")
+                if lc in {"core", "adjacent", "cross_domain", "canonical"}:
+                    by_layer.setdefault(lc, []).append(rec)
+        if any(by_layer.get(k) for k in ("cross_domain", "canonical")):
+            text.extend(["## 各层高分速览（防止跨域与经典被核心层压沉）", ""])
+            for lk, ll in (("core", "核心近邻"), ("adjacent", "相邻启发"), ("cross_domain", "跨域同构"), ("canonical", "经典回溯")):
+                top_l = sorted(by_layer.get(lk, ()), key=lambda r: (-r["decision"]["priority"], r["candidate_id"]))[:3]
+                if top_l:
+                    text.append(f"- **{ll}**：" + "；".join(f"{r['candidate_id']}（{r['decision']['priority']:.2f}，{r['candidate_card']['title'][:50]}）" for r in top_l))
+            text.append("")
         for record in packet["jev_run"]["records"]:
             card = record["candidate_card"]
             src = pool_map.get(card["id"], card)

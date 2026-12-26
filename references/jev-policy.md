@@ -4,7 +4,9 @@ Jev 是主工作流的默认语义筛选引擎。候选公开字段与英文摘�
 
 仅显式标记 `abstract_language=en`、有题名、ID 和限长摘要的候选可发送；标记来自数据源，不能为了补齐数量而猜测。S2 当前缺少语言字段，因此通常会跳过，而非因为来源名称被禁止。preflight 同时剔除种子、已推和同批重复项。摘要超过 24000 字符或切句超过 254 条会跳过，确保有限选项接口可接受。
 
-问题集升级为单阶段 6 题 `paper-radar-jev-v2`（保留 `layer` 的全部 6 个选项含 `canonical`，移除未参与排序与复核的两道类比附题及远程 `candidate.abstract_sentences` 重复字段，本地审计仍确定性保留切句；`screening.py` 继续兼容历史 `paper-radar-jev-v1` 筛选包）。每项题型、选择、取值、概率键、有限数值、概率合计和固定响应模型都校验。实际 API 会把数值舍入到两位小数，检查误差按每项 0.005 的舍入范围传播；非法标签、负概率、无穷和 NaN 仍拒绝。异常响应留在审计中，优先级归零且不缓存。
+问题集继续保持单阶段 6 题 `paper-radar-jev-v2`（保留 `layer` 的全部 6 个选项含 `canonical`，`screening.py` 继续兼容历史 `paper-radar-jev-v1` 筛选包）。除 TypeSafe 直连（`jev-1.13.0`/`jev-1.14.0`）外，同一纯标准库适配器支持 `JEV_PROVIDER=openrouter`（推荐 `liquid/d1.3-ultra`）、`liquid`（`d1-ultra`）与 `gemini`（`gemini-decision-2`）：非 TypeSafe 端仅在传输层拍平 `negative_conflict.instructions` 字典（Gemini 省略 `noul.criteria` 并对缺省响应 `model` 显式标记 `model_echoed=False`），本地缓存与指纹契约不变；响应模型通过边界安全前缀匹配兼容 OpenRouter 日期快照回显并拦截模型漂移。每项题型、选择、取值、概率键、有限数值、概率合计和响应模型都校验；缓存命中不再占用 `--limit` 请求配额。
+
+跨三线 150 篇分层盲标参考集（待真人 PI 复核）与双全池 591 篇实测显示：`liquid/d1.3-ultra` 与 `gemini-decision-2` 均显著优于 `jev-1.13.0`/`1.14.0` 与词面 `prerank` Top-40 硬截断，而两级免费粗筛漏斗更慢且拉低排序质量，故主线采用单模型宽池直扫（默认 `--limit 300`）并在 `review.md` 顶部提供“各层高分速览”防止跨域与经典被核心层压沉。`sift.py deliver --audit-claims` 可选触发轻量 `no_unsupported_claim` 出口探针，以建议性 `claim-audit.json` 警示越出摘要字面范围的推荐理由，不静默改动正文。`evidence_readiness` 题在 450 次评估中 0 次命中 `needs_full_text`，暂保留以兼容 `v2` 缓存，留待未来大版本清理。
 
 主流程 sift.py screen 固定 review。独立实验的 shadow 保存输入顺序；review 按可用层概率与 fit 构成的启发式排序。排序前仅将已通过舍入检查的层概率归一化，原始答案不变。此分数不是经用户校准的偏好概率、科学质量或推荐成功率。confidence 只描述返回分布，默认不设拦截阈值。经典标签须另有引用或历史证据，跨域标签须另写同构与迁移边界；两者都标记为需独立复核。
 

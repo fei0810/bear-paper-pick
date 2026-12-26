@@ -151,9 +151,13 @@ class ScreeningTests(unittest.TestCase):
             fake = FakeClient()
             first = sift.read(self.screen(root, client=fake, limit=1))
             second = sift.read(self.screen(root, name="r2", client=fake, limit=1))
-            self.assertEqual(len(fake.calls), 1)
+            # Cache hit for W1 must not consume limit=1, so W2 uses the 1 remote request slot.
+            self.assertEqual(len(fake.calls), 2)
             self.assertEqual(len(first["jev_run"]["deferred"]), 1)
-            self.assertTrue(second["jev_run"]["records"][0]["transport"]["cache_hit"])
+            self.assertEqual(second["jev_run"]["deferred"], [])
+            by_id = {r["candidate_id"]: r for r in second["jev_run"]["records"]}
+            self.assertTrue(by_id["W1"]["transport"]["cache_hit"])
+            self.assertFalse(by_id["W2"]["transport"]["cache_hit"])
             with self.assertRaisesRegex(ValueError, "已存在"):
                 self.screen(root, client=fake)
 
@@ -491,7 +495,8 @@ class ScreeningTests(unittest.TestCase):
             # Plan accounting reflects cached W_dc (1 cached, 1 new remote call when W_w2 is added)
             pool.append(candidate("W_w2", publication_date="2026-09-20"))
             fetch.write_json(pool, root / "candidates.json")
-            plan_path = sift.screen(root / "candidates.json", root / "profile.json", root / "plan-check", limit=2, plan_only=True)
+            with patch.dict(os.environ, {}, clear=True):
+                plan_path = sift.screen(root / "candidates.json", root / "profile.json", root / "plan-check", limit=2, plan_only=True, env_file=root / "missing.env")
             plan = sift.read(plan_path)
             self.assertEqual(plan["cached_ids"], ["W_dc"])
             self.assertEqual(plan["planned_remote_calls"], 1)
@@ -523,6 +528,92 @@ class ScreeningTests(unittest.TestCase):
             self.assertEqual(len(fake.calls), 6)
             self.assertEqual(sorted(r["candidate_id"] for r in pkt3["jev_run"]["records"]), ["W_dc", "W_w2"])
             self.assertNotIn("carryover_records", pkt3)
+
+
+    def test_v2_acronym_prerank_layer_summary_preprint_upgrade_feedback_sort_and_multi_line_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            line1 = root / "chem"
+            line2 = root / "cs"
+            line1.mkdir(); line2.mkdir()
+            prof = copy.deepcopy(PROFILE)
+            prof["line_name"] = "chem"
+            prof["positive_axes"] = [{"id": "dft", "description": "DFT screening of MOF catalysts using XRD."}]
+            prof["selection_policy"] = {"recent_since": "2026-09-15", "lookback_days": 10}
+            prof["search_recipes"] = {"queries": ["MOF DFT"], "author_ids": ["A123"]}
+            # Confirm recipes & lookback never leak to remote profile context
+            rem = jev_rank.remote_profile_context(prof)
+            self.assertNotIn("search_recipes", rem)
+            self.assertNotIn("selection_policy", rem)
+            c_acr = candidate("W_acr", title="High-throughput MOF and DFT catalysis", abstract="We run DFT and XRD.", publication_date="2026-09-20")
+            c_plain = candidate("W_plain", title="Unrelated generic study", abstract="Nothing matching here.", publication_date="2026-09-20")
+            c_upg = candidate("W_formal", title="Formal Version", doi="10.1000/formal", publication_date="2026-09-21",
+                              version_links=[{"relation": "has-preprint", "doi": "10.1101/2026.01.01.0001", "source": "crossref"}])
+            pool1 = [c_plain, c_acr, c_upg]
+            seen1 = [
+                {"id": "W_old_pre", "doi": "10.1101/2026.01.01.0001", "title": "Old Preprint", "date": "2026-08-01",
+                 "feedback": [{"value": "up", "date": "2026-08-02", "note": "older"}]},
+                {"id": "W_early", "title": "Early Entry", "date": "2026-07-01",
+                 "feedback": [{"value": "down", "date": "2026-09-25", "note": "newest"}]},
+            ]
+            # Deliberately put newer feedback on an earlier list item to verify global date sorting
+            seen1[0], seen1[1] = seen1[1], seen1[0]
+            fetch.write_json(pool1, line1 / "candidates.json")
+            fetch.write_json(prof, line1 / "profile_snapshot.json")
+            fetch.write_json(seen1, line1 / "seen.json")
+            ranked = sift.prerank(pool1, prof, set(), seen1, top=3)
+            self.assertEqual(ranked[0]["id"], "W_acr")
+            self.assertIn("dft", ranked[0]["matched_words"])
+            self.assertIn("mof", ranked[0]["matched_words"])
+
+            class CrossDomainFake(FakeClient):
+                def evaluate(self, state, questions):
+                    resp, meta = super().evaluate(state, questions)
+                    if state["candidate"]["id"] == "W_plain":
+                        resp["answers"]["layer"] = {"type": "choice", "choice": "cross_domain", "confidence": 0.9,
+                                                    "probabilities": {"core": 0.02, "adjacent": 0.04, "cross_domain": 0.9, "canonical": 0.02, "exclude": 0.01, "insufficient": 0.01}}
+                    return resp, meta
+
+            with patch.dict(os.environ, {"TYPESAFE_API_KEY": "t"}, clear=True):
+                pkt_path = sift.screen(line1 / "candidates.json", line1 / "profile_snapshot.json", line1 / "rev",
+                                       client=CrossDomainFake(), limit=10, env_file=line1 / "missing.env")
+            rev_md = (line1 / "rev/review.md").read_text(encoding="utf-8")
+            self.assertIn("## 往期已读预印本正式发表提醒", rev_md)
+            self.assertIn("W_formal", rev_md)
+            self.assertIn("## 各层高分速览", rev_md)
+            self.assertLess(rev_md.index("older"), rev_md.index("newest"))
+
+            prof2 = copy.deepcopy(PROFILE); prof2["line_name"] = "cs"
+            fetch.write_json([candidate("W_cs")], line2 / "candidates.json")
+            fetch.write_json(prof2, line2 / "profile_snapshot.json")
+            fetch.write_json([], line2 / "seen.json")
+            with patch.dict(os.environ, {}, clear=True):
+                dash = sift.status_report(root_dir=root, env_file=root / "missing.env")
+            self.assertIn("多研究线晨读汇总", dash)
+            self.assertIn("chem：", dash)
+            self.assertIn("建议抓数 --since 2026-09-05", dash)
+            self.assertIn("预印转正 1", dash)
+            self.assertIn("cs：", dash)
+
+            # Deliver --audit-claims advisory probe
+            class ClaimAuditFake:
+                config = {"model": "liquid/d1.3-ultra"}
+                def evaluate(self, state, questions):
+                    return {"model": "liquid/d1.3-ultra-20261130", "answers": {"unsupported": {"type": "noul", "noul": 0.88}}, "usage": {"input_tokens": 50}}, {}
+            sel = {"line": "chem", "run_id": "d_aud", "as_of": "2026-09-29", "picks": [
+                {"id": "W_acr", "layer": "core", "why": "Exaggerated claim.", "screening_note": "Test."},
+            ]}
+            prof_ok = copy.deepcopy(prof); prof_ok["layer_targets"] = {x: "0-2" for x in sift.LAYERS}
+            fetch.write_json(prof_ok, line1 / "profile_snapshot.json")
+            pkt_ok = sift.screen(line1 / "candidates.json", line1 / "profile_snapshot.json", line1 / "rev2", mode="basic", reason="test")
+            fetch.write_json(sel, line1 / "sel.json")
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                sift.deliver(line1 / "candidates.json", line1 / "profile_snapshot.json", line1 / "sel.json", pkt_ok, line1 / "dig",
+                             [], [f"{k}=fixture" for k in sift.LAYERS], skip_verify=True, audit_claims_flag=True, client=ClaimAuditFake())
+            audit = sift.read(line1 / "dig/claim-audit.json")
+            self.assertEqual(audit["flagged_count"], 1)
+            self.assertIn("出口反夸大探针提示 1 篇", buf.getvalue())
 
 
 if __name__ == "__main__":

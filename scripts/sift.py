@@ -318,11 +318,7 @@ def register(receipt_path, pool_path, profile_path):
 
 
 def _resolve_model_and_min_conf(env_file=None):
-    selected_env = jev_rank.resolve_env_file(env_file)
-    values = jev_rank.read_dotenv(selected_env)
-    model = (jev_rank.os.environ.get("JEV_MODEL") or values.get("JEV_MODEL") or jev_rank.DEFAULT_MODEL).strip()
-    raw_mc = (jev_rank.os.environ.get("JEV_MIN_CONFIDENCE") or values.get("JEV_MIN_CONFIDENCE") or "").strip()
-    min_conf = float(raw_mc) if raw_mc else None
+    _, _, _, model, min_conf = jev_rank.resolve_provider_defaults(env_file)
     return model, min_conf
 
 
@@ -349,10 +345,19 @@ def _valid_cached_records(line_dir, profile, pool, seeds, seen, *, model=None, m
     return cached_records
 
 
-def prerank(pool, profile, seeds, seen, top=40, *, excluded_ids=None):
-    """Transparent lexical/channel baseline; prioritizes in-window & classic candidates when recent_since is set."""
+_ACRONYM_RE = re.compile(r"\b(?:[A-Z]{2,6}|ctDNA|cfDNA|scRNA|mRNA|siRNA|CRISPR)\b")
+
+
+def _lex_tokens(text):
     stop = {"with", "from", "that", "this", "using", "uses", "research", "methods", "method", "data", "models", "model", "only", "into", "their", "through"}
-    words = set(re.findall(r"[a-z]{4,}", " ".join(x["description"] for x in profile["positive_axes"]).lower())) - stop
+    words = set(re.findall(r"[a-z]{4,}", text.lower())) - stop
+    acrs = {m.lower() for m in _ACRONYM_RE.findall(text)} - {"the", "and", "for", "with"}
+    return words | acrs
+
+
+def prerank(pool, profile, seeds, seen, top=40, *, excluded_ids=None):
+    """Transparent lexical/channel baseline; matches short uppercase acronyms and prioritizes in-window/classic candidates."""
+    words = _lex_tokens(" ".join(x["description"] for x in profile["positive_axes"]))
     used = seeds | set().union(*(fetch.identity_keys(x) for x in seen))
     skip_ids = set(excluded_ids or ())
     window = (profile.get("selection_policy") or {}).get("recent_since")
@@ -360,7 +365,7 @@ def prerank(pool, profile, seeds, seen, top=40, *, excluded_ids=None):
     for item in pool:
         if item["id"] in skip_ids or (fetch.identity_keys(item) & used): continue
         channels = item.get("channels") or [item.get("channel")]
-        matches = sorted(words & set(re.findall(r"[a-z]{4,}", (item["title"] + " " + item.get("abstract", "")).lower())))
+        matches = sorted(words & _lex_tokens(item["title"] + " " + item.get("abstract", "")))
         cites = item.get("cites_seeds") or list(filter(None, [item.get("cites_seed")]))
         score = len(matches) + min(len(channels), 3) + 2 * bool(cites)
         pub = item.get("publication_date")
@@ -372,7 +377,7 @@ def prerank(pool, profile, seeds, seen, top=40, *, excluded_ids=None):
     return sorted(cards, key=lambda x: (not x["in_window"], -x["rule_score"], x["id"]))[:top]
 
 
-def screen(pool_path, profile_path, destination, mode="jev", reason=None, limit=40, plan_only=False, env_file=None, client=None,
+def screen(pool_path, profile_path, destination, mode="jev", reason=None, limit=300, plan_only=False, env_file=None, client=None,
            *, concurrency=jev_rank.DEFAULT_CONCURRENCY, max_input_tokens=None, fresh=False):
     if limit < 1 or limit > 1000:
         raise ValueError("每次 screen 的 limit 须在 1 至 1000 之间")
@@ -423,7 +428,7 @@ def screen(pool_path, profile_path, destination, mode="jev", reason=None, limit=
     return destination / "screening.json"
 
 
-def deliver(pool_path, profile_path, selection_path, screening_path, destination, reports, skips, *, skip_verify=False, raw_dir=None):
+def deliver(pool_path, profile_path, selection_path, screening_path, destination, reports, skips, *, skip_verify=False, raw_dir=None, audit_claims_flag=False, env_file=None, client=None):
     selection = read(selection_path)
     pool, profile, seeds, seen = context(pool_path, profile_path)
     if not skip_verify:
@@ -439,26 +444,60 @@ def deliver(pool_path, profile_path, selection_path, screening_path, destination
             finally:
                 fetch.RAW_DIR = prev_raw
             pool, profile, seeds, seen = context(pool_path, profile_path)
-    return render(selection, pool, profile, seeds, seen, channel_summary(reports, skips), destination, read(screening_path))
+    receipt = render(selection, pool, profile, seeds, seen, channel_summary(reports, skips), destination, read(screening_path))
+    if audit_claims_flag:
+        by_id = {p["id"]: p for p in pool}
+        own = client is None
+        active = client or jev_rank.JevClient(jev_rank.load_config(env_file), concurrency=1)
+        try:
+            audit = jev_rank.audit_claims(active, selection.get("picks", []), by_id)
+        finally:
+            if own and hasattr(active, "close"): active.close()
+        fetch.write_json(audit, Path(destination) / "claim-audit.json")
+        if audit["flagged_count"]:
+            print(f"WARN: 出口反夸大探针提示 {audit['flagged_count']} 篇推荐理由可能含未获摘要支持的表述，请复核 {Path(destination) / 'claim-audit.json'}", file=sys.stderr)
+    return receipt
 
 
-def status_report(pool_path=None, profile_path=None, env_file=None):
-    """Zero-network environment doctor and optional research-line dashboard (never prints secret values)."""
+def _recommended_since(profile):
+    policy = profile.get("selection_policy") or {}
+    window, lb = policy.get("recent_since"), policy.get("lookback_days", 10)
+    if not window: return None
+    try: return (dt.date.fromisoformat(window) - dt.timedelta(days=lb)).isoformat()
+    except ValueError: return window
+
+
+def status_report(pool_path=None, profile_path=None, env_file=None, *, root_dir=None):
+    """Zero-network environment doctor and single/multi-line Monday morning dashboard (never prints secret values)."""
     ver_file = Path(__file__).resolve().parents[1] / "VERSION"
     version = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "unknown"
     resolved = jev_rank.resolve_env_file(env_file)
     vals = jev_rank.read_dotenv(resolved)
     pick_val = lambda k, *al: next((jev_rank.os.environ.get(x) or vals.get(x) for x in (k, *al) if (jev_rank.os.environ.get(x) or vals.get(x))), "")
-    has_jev = bool(pick_val("TYPESAFE_API_KEY").strip())
-    jev_model = pick_val("JEV_MODEL").strip() or jev_rank.DEFAULT_MODEL
+    prov, _, key_env, jev_model, _ = jev_rank.resolve_provider_defaults(env_file)
+    has_jev = bool(pick_val(key_env).strip())
     has_oa = bool(pick_val("OPENALEX_API_KEY").strip())
     has_s2 = bool(pick_val("SEMANTIC_SCHOLAR_API_KEY", "S2_API_KEY").strip())
     lines = [
         f"Bear Paper Pick v{version}｜环境与配置检查（零网络）：Python {sys.version.split()[0]}｜配置文件 {resolved}（{'存在' if resolved.exists() else '未创建'}）",
-        f"服务就绪：Jev={'已配置（' + jev_model + '）' if has_jev else '未配置'}｜OpenAlex Key={'已配置' if has_oa else '未配置（可用公开额度）'}｜S2 Key={'已配置' if has_s2 else '未配置（s2 推荐跳过；enrich 仍匿名查公开 DOI，可用 --no-s2 关闭）'}",
+        f"服务就绪：Jev={('已配置（' + (jev_model if prov == 'typesafe' else prov + ':' + jev_model) + '）') if has_jev else '未配置'}｜OpenAlex Key={'已配置' if has_oa else '未配置（可用公开额度）'}｜S2 Key={'已配置' if has_s2 else '未配置（s2 推荐跳过；enrich 仍匿名查公开 DOI，可用 --no-s2 关闭）'}",
     ]
     if not has_jev:
-        lines.append("未配置 TYPESAFE_API_KEY 可选路径：① 配置 Key 启用默认 Jev 主流程（单篇约 2.1k-2.5k input tokens）；② 由用户显式确认后运行 --mode basic --reason \"原因\"（禁止静默降级）。")
+        lines.append("未配置 TYPESAFE_API_KEY 可选路径：① 配置 TYPESAFE_API_KEY、OPENROUTER_API_KEY（推荐 liquid/d1.3-ultra，300 篇约 $0.02）、LIQUID_API_KEY 或 GEMINI_API_KEY；② 由用户显式确认后运行 --mode basic --reason \"原因\"（禁止静默降级）。")
+    if root_dir:
+        base = Path(root_dir)
+        sublines = sorted(p for p in base.iterdir() if p.is_dir() and (p / "profile_snapshot.json").is_file() and (p / "candidates.json").is_file())
+        lines.append(f"多研究线晨读汇总（{base}，共 {len(sublines)} 条线）：")
+        for sub in sublines:
+            pool, profile, seeds, seen = context(sub / "candidates.json", sub / "profile_snapshot.json")
+            used = seeds | set().union(*(fetch.identity_keys(x) for x in seen))
+            active = [p for p in pool if not (fetch.identity_keys(p) & used)]
+            elig = [p for p in active if not p.get("is_retracted") and not p.get("metadata_conflict") and not jev_rank.eligibility(p)]
+            cached_ids = {r["candidate_id"] for r in _valid_cached_records(sub, profile, pool, seeds, seen, model=jev_model)}
+            upg = len(fetch.preprint_upgrade_matches(pool, seen))
+            rec_s = _recommended_since(profile) or "-"
+            lines.append(f"- {profile['line_name']}：活跃 {len(active)}｜合格 {len(elig)}｜已缓存 {len(cached_ids)}｜待评 {len([p for p in elig if p['id'] not in cached_ids])}｜已推 {len(seen)}｜预印转正 {upg}｜建议抓数 --since {rec_s}")
+        return "\n".join(lines)
     if pool_path or profile_path:
         if not (pool_path and profile_path):
             raise ValueError("查看研究线水位须同时提供 --pool 与 --profile")
@@ -478,9 +517,14 @@ def status_report(pool_path=None, profile_path=None, env_file=None):
         up_cnt = sum(1 for s in seen if isinstance(s.get("feedback"), list) and s["feedback"] and s["feedback"][-1].get("value") == "up")
         dn_cnt = sum(1 for s in seen if isinstance(s.get("feedback"), list) and s["feedback"] and s["feedback"][-1].get("value") == "down")
         window = (profile.get("selection_policy") or {}).get("recent_since") or "未指定"
-        lines.append(f"研究线：{profile['line_name']}｜时间窗起点 {window}｜种子标识 {len(seeds)}｜已推送 {len(seen)}（👍 {up_cnt} / 👎 {dn_cnt}）")
+        rec_s = _recommended_since(profile)
+        upg_cnt = len(fetch.preprint_upgrade_matches(pool, seen))
+        recipes = profile.get("search_recipes") or {}
+        lines.append(f"研究线：{profile['line_name']}｜时间窗起点 {window}" + (f"（建议抓数重叠起点 --since {rec_s}）" if rec_s else "") + f"｜种子标识 {len(seeds)}｜已推送 {len(seen)}（👍 {up_cnt} / 👎 {dn_cnt}）")
         lines.append(f"候选池：总计 {len(pool)}｜未推活跃 {len(active)}｜Jev 合格 {len(elig)}（当前画像已缓存 {len(cached_ids)}，待新评 {len(uncached_elig)}，全量新请求预估 ~{est_tok} input tokens）｜待补摘要/语种 {need_enrich}"
-                     + ("（建议先运行 fetch.py enrich）" if need_enrich else ""))
+                     + ("（建议先运行 fetch.py enrich）" if need_enrich else "") + (f"｜已读预印转正 {upg_cnt}" if upg_cnt else ""))
+        if recipes.get("queries") or recipes.get("author_ids"):
+            lines.append(f"检索配方：queries {len(recipes.get('queries') or [])} 条｜关注作者 {len(recipes.get('author_ids') or [])} 位")
     return "\n".join(lines)
 
 
@@ -491,6 +535,7 @@ def main(argv=None):
         st = sub.add_parser(name)
         st.add_argument("--pool")
         st.add_argument("--profile")
+        st.add_argument("--root", help="扫描目录下多条研究线并一屏汇总")
         st.add_argument("--env-file")
     for name in ("prerank", "screen", "validate", "render", "deliver", "register"):
         command = sub.add_parser(name)
@@ -502,7 +547,7 @@ def main(argv=None):
         if name == "screen":
             command.add_argument("--mode", choices=("jev", "basic"), default="jev")
             command.add_argument("--reason")
-            command.add_argument("--limit", type=int, default=40)
+            command.add_argument("--limit", type=int, default=300)
             command.add_argument("--concurrency", type=int, default=jev_rank.DEFAULT_CONCURRENCY)
             command.add_argument("--max-input-tokens", type=int)
             command.add_argument("--fresh", action="store_true", help="仅将本次配额用于当前画像下尚无有效缓存的新候选/变更候选，并保留往期有效缓存备选")
@@ -515,11 +560,13 @@ def main(argv=None):
             command.add_argument("--channel-skip", action="append", default=[])
         if name == "deliver":
             command.add_argument("--skip-verify", action="store_true")
+            command.add_argument("--audit-claims", action="store_true", help="调用 Decision API 轻量审计入选推荐理由是否越出摘要范围")
+            command.add_argument("--env-file")
             command.add_argument("--raw-dir")
     args = parser.parse_args(argv)
     try:
         if args.command in {"status", "doctor"}:
-            print(status_report(args.pool, args.profile, args.env_file))
+            print(status_report(args.pool, args.profile, args.env_file, root_dir=args.root))
         elif args.command == "screen":
             path = screen(args.pool, args.profile, args.out, args.mode, args.reason, args.limit, args.plan_only, args.env_file,
                           concurrency=args.concurrency, max_input_tokens=args.max_input_tokens, fresh=args.fresh)
@@ -531,7 +578,8 @@ def main(argv=None):
         elif args.command == "register":
             print(f"已登记 {register(args.receipt, args.pool, args.profile)} 篇（重复运行幂等）")
         elif args.command == "deliver":
-            deliver(args.pool, args.profile, args.selection, args.screening, args.out, args.channel_report, args.channel_skip, skip_verify=args.skip_verify, raw_dir=args.raw_dir)
+            deliver(args.pool, args.profile, args.selection, args.screening, args.out, args.channel_report, args.channel_skip,
+                    skip_verify=args.skip_verify, raw_dir=args.raw_dir, audit_claims_flag=args.audit_claims, env_file=args.env_file)
             print(f"已生成 digest.md、references.bib 和 receipt.json：{args.out}")
         elif args.command == "render":
             pool, profile, seeds, seen = context(args.pool, args.profile)

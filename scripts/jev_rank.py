@@ -33,6 +33,12 @@ from profile_snapshot import read_profile, validate_profile  # noqa: E402
 API_BASE = "https://api.typesafe.ai/v1"
 DEFAULT_MODEL = "jev-1.13.0"
 DEFAULT_MODE = "review"
+PROVIDER_SPECS = {
+    "typesafe": ("https://api.typesafe.ai/v1", "TYPESAFE_API_KEY", "jev-1.13.0", "jev-"),
+    "openrouter": ("https://openrouter.ai/api/alpha/decisions", "OPENROUTER_API_KEY", "liquid/d1.3-ultra", "liquid/d1.3-ultra"),
+    "liquid": ("https://api.liquid.ai/decisions/v1/systemone", "LIQUID_API_KEY", "d1-ultra", "d1-ultra"),
+    "gemini": ("https://generativelanguage.googleapis.com/v1beta/decisions", "GEMINI_API_KEY", "gemini-decision-2", "gemini-decision-2"),
+}
 ALLOWED_SCOPE = "public_metadata_and_english_abstract_only"
 LEGACY_QUESTION_SET_VERSION = "paper-radar-jev-v1"
 QUESTION_SET_VERSION = "paper-radar-jev-v2"
@@ -71,14 +77,65 @@ def write_json(value, path):
         except FileNotFoundError: pass
         raise
 
+def _model_matches(requested, reported):
+    req, rep = str(requested or "").strip().lower(), str(reported or "").strip().lower()
+    if not req or not rep: return False
+    if rep == req: return True
+    return rep.startswith(req) and rep[len(req)] in {"-", "_", ".", ":", "/"}
+
+
+def _choose_provider(choose):
+    explicit = choose("JEV_PROVIDER").strip().lower()
+    if explicit:
+        if explicit not in PROVIDER_SPECS:
+            raise ConfigError("JEV_PROVIDER 仅支持 typesafe、openrouter、liquid 或 gemini")
+        return explicit
+    for prov, (_, key_env, _, _) in PROVIDER_SPECS.items():
+        if choose(key_env).strip():
+            return prov
+    return "typesafe"
+
+
+def resolve_provider_defaults(env_file=None, environ=None):
+    environ = os.environ if environ is None else environ
+    vals = read_dotenv(resolve_env_file(env_file, environ))
+    choose = lambda name, default="": environ.get(name) or vals.get(name) or default
+    prov = _choose_provider(choose)
+    url, key_env, default_model, _ = PROVIDER_SPECS[prov]
+    model = choose("JEV_MODEL", default_model).strip() or default_model
+    raw_mc = choose("JEV_MIN_CONFIDENCE").strip()
+    return prov, url, key_env, model, (float(raw_mc) if raw_mc else None)
+
+
+def _adapt_questions(provider, state, questions):
+    if provider == "typesafe":
+        return {"state": state, "questions": questions}
+    qs = {}
+    for qid, q in questions.items():
+        qcopy = dict(q)
+        if qcopy.get("type") == "noul" and isinstance(qcopy.get("instructions"), dict):
+            ins = qcopy["instructions"]
+            axes = "; ".join(f"{a['id']}: {a['description']}" for a in (ins.get("negative_axes") or []))
+            qcopy["instructions"] = f"{ins.get('question', '')} Negative axes: {axes}".strip()
+        if provider == "gemini" and qcopy.get("type") == "noul":
+            qcopy.pop("criteria", None)
+        qs[qid] = qcopy
+    if provider == "gemini":
+        return {"input": json.dumps(state, ensure_ascii=False), "questions": qs}
+    return {"state": state, "questions": qs}
+
+
 def load_config(env_file=None, environ=None):
     environ = os.environ if environ is None else environ
     env_file = resolve_env_file(env_file, environ)
     file_values = read_dotenv(env_file)
     choose = lambda name, default="": environ.get(name) or file_values.get(name) or default
-    key = choose("TYPESAFE_API_KEY")
-    if not key.strip(): raise ConfigError(f"未找到 TYPESAFE_API_KEY。请在 {env_file} 中设置，或显式提供环境变量。")
-    model, mode, scope = choose("JEV_MODEL", DEFAULT_MODEL).strip(), choose("JEV_MODE", DEFAULT_MODE).strip(), choose("JEV_EXTERNAL_SEND_SCOPE", ALLOWED_SCOPE).strip()
+    provider = _choose_provider(choose)
+    api_base, key_env, default_model, expected_prefix = PROVIDER_SPECS[provider]
+    key = choose(key_env)
+    if not key.strip():
+        raise ConfigError(f"未找到 {key_env}（provider={provider}）。请在 {env_file} 中设置，或显式提供环境变量。")
+    model, mode, scope = choose("JEV_MODEL", default_model).strip(), choose("JEV_MODE", DEFAULT_MODE).strip(), choose("JEV_EXTERNAL_SEND_SCOPE", ALLOWED_SCOPE).strip()
     if mode not in {"shadow", "review"}: raise ConfigError("JEV_MODE 目前只允许 shadow 或 review；apply 需待独立校准后开放")
     if scope != ALLOWED_SCOPE: raise ConfigError("首发只允许 JEV_EXTERNAL_SEND_SCOPE=public_metadata_and_english_abstract_only")
     if not model: raise ConfigError("JEV_MODEL 不能为空")
@@ -87,7 +144,9 @@ def load_config(env_file=None, environ=None):
         try: min_confidence = float(raw_confidence)
         except ValueError: raise ConfigError("JEV_MIN_CONFIDENCE 必须是 0 到 1 之间的数") from None
         if not 0 <= min_confidence <= 1: raise ConfigError("JEV_MIN_CONFIDENCE 必须是 0 到 1 之间的数")
-    return {"api_key": key, "model": model, "mode": mode, "scope": scope, "min_confidence": min_confidence, "env_file": str(env_file)}
+    return {"api_key": key, "api_key_env": key_env, "provider": provider, "api_base": api_base,
+            "expected_prefix": expected_prefix, "model": model, "mode": mode, "scope": scope,
+            "min_confidence": min_confidence, "env_file": str(env_file)}
 
 
 DEFAULT_CONCURRENCY = 4
@@ -107,8 +166,10 @@ class JevClient:
         if not isinstance(concurrency, int) or isinstance(concurrency, bool) or not 1 <= concurrency <= MAX_CONCURRENCY:
             raise ConfigError(f"concurrency 须在 1 到 {MAX_CONCURRENCY} 之间")
         self.config, self.timeout, self.retries = config, timeout, retries
+        self.provider = config.get("provider", "typesafe")
+        self.api_base = config.get("api_base", API_BASE)
         self.opener, self.sleeper, self.concurrency = opener, sleeper or time.sleep, concurrency
-        parsed = urllib.parse.urlsplit(API_BASE)
+        parsed = urllib.parse.urlsplit(self.api_base)
         self._host, self._port, self._base_path = parsed.hostname or "api.typesafe.ai", parsed.port or 443, parsed.path.rstrip("/")
         self._ssl_ctx = ssl.create_default_context()
         self._conn_factory = conn_factory or (lambda h, p, to, ctx: http.client.HTTPSConnection(h, p, timeout=to, context=ctx))
@@ -201,8 +262,10 @@ class JevClient:
 
     def request(self, method, path, body=None):
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-        headers = {"Authorization": f"Bearer {self.config['api_key']}", "Accept": "application/json"}
+        headers = ({"x-goog-api-key": self.config["api_key"], "Accept": "application/json"}
+                   if self.provider == "gemini" else {"Authorization": f"Bearer {self.config['api_key']}", "Accept": "application/json"})
         if data is not None: headers["Content-Type"] = "application/json"
+        req_path = path if self.provider == "typesafe" else ""
         attempts, started = 0, time.monotonic()
         while True:
             slot_held = False
@@ -211,11 +274,11 @@ class JevClient:
                 self._acquire_slot()
                 slot_held = True
                 if self.opener is not None:
-                    req = urllib.request.Request(API_BASE + path, data=data, headers=headers, method=method)
+                    req = urllib.request.Request(self.api_base + req_path, data=data, headers=headers, method=method)
                     with self.opener(req, timeout=self.timeout) as response:
                         payload = json.load(response)
                     return payload, {"attempts": attempts + 1, "latency_ms": round((time.monotonic() - started) * 1000)}
-                status, raw, retry_after, reused = self._send_pooled(method, path, data, headers)
+                status, raw, retry_after, reused = self._send_pooled(method, req_path, data, headers)
                 if 200 <= status < 300:
                     try: payload = json.loads(raw.decode("utf-8"))
                     except (UnicodeDecodeError, json.JSONDecodeError) as error:
@@ -249,8 +312,14 @@ class JevClient:
         return self.request("GET", "/models")
 
     def evaluate(self, state, questions):
-        body = {"state": state, "model": self.config["model"], "questions": questions}
-        return self.request("POST", "/systemone", body)
+        body = {"model": self.config["model"], **_adapt_questions(self.provider, state, questions)}
+        payload, meta = self.request("POST", "/systemone", body)
+        if isinstance(payload, dict) and self.provider == "gemini" and not payload.get("model"):
+            payload = {**payload, "model": self.config["model"]}
+            meta["model_echoed"] = False
+        elif isinstance(payload, dict):
+            meta["model_echoed"] = isinstance(payload.get("model"), str) and bool(payload.get("model"))
+        return payload, meta
 
 
 def validate_answer_response(response, question_ids):
@@ -292,13 +361,13 @@ def run_smoke(config, out_dir, client=None):
     client = client or JevClient(config, concurrency=1)
     try:
         state, questions = smoke_state_and_questions()
-        models, models_meta = client.list_models()
+        models, models_meta = client.list_models() if config.get("provider", "typesafe") == "typesafe" else ({"models": []}, {"skipped": True})
         response, eval_meta = client.evaluate(state, questions)
     finally:
         if own_client and hasattr(client, "close"): client.close()
     validate_answer_response(response, questions.keys())
     problems = answer_problems(response["answers"], questions)
-    if problems or response["model"] != config["model"]:
+    if problems or not _model_matches(config["model"], response["model"]):
         raise ValueError("smoke 响应不满足固定模型与 typed answer 契约")
     record = {
         "schema_version": "paper-radar-jev-smoke-v1", "run_id": str(uuid.uuid4()), "created_at": utc_now(),
@@ -487,7 +556,7 @@ def read_cached_response(out_dir, model, state, questions):
             response = json.loads(path.read_text(encoding="utf-8"))
             validate_answer_response(response, questions.keys())
             problems = answer_problems(response["answers"], questions)
-            if not problems and response["model"] == model:
+            if not problems and _model_matches(model, response["model"]):
                 return response, {"attempts": 0, "latency_ms": 0, "cache_hit": True}, fingerprint, problems
         except (OSError, ValueError, TypeError):
             pass  # A damaged cache is disposable; input files are not.
@@ -508,10 +577,12 @@ def cached_or_evaluate(client, out_dir, state, questions, *, quota=None):
         if quota: quota.settle_tokens(est, None)
         raise
     if quota:
-        quota.settle_tokens(est, (response.get("usage") if isinstance(response, dict) else None or {}).get("input_tokens"))
+        usage = (response.get("usage") if isinstance(response, dict) else None) or {}
+        actual_in = usage.get("input_tokens") if usage.get("input_tokens") is not None else usage.get("total_input_tokens")
+        quota.settle_tokens(est, actual_in)
     validate_answer_response(response, questions.keys())
     problems = answer_problems(response["answers"], questions)
-    if response["model"] != client.config["model"]:
+    if not _model_matches(client.config["model"], response["model"]):
         problems.append("response_model_mismatch")
     if not problems:
         write_json(response, cache_path(out_dir, fingerprint))
@@ -571,25 +642,30 @@ def preflight(profile, candidates, out_dir, limit=None, seen=None):
     return eligible, skipped, deferred
 
 def run_plan(profile, candidates, out_dir, model=DEFAULT_MODEL, limit=None, seen=None, *, cache_dir=None, max_input_tokens=None):
-    items, skipped, deferred = preflight(profile, candidates, out_dir, limit, seen)
+    items, skipped, _ = preflight(profile, candidates, out_dir, None, seen)
     lookup_dir = cache_dir if cache_dir is not None else out_dir
-    requests, cached_ids, budget_deferred = [], [], []
-    est_remote_tokens = 0
+    requests, cached_ids, budget_deferred, deferred = [], [], [], []
+    est_remote_tokens = planned_remote = 0
     for item in items:
         card = public_candidate_card(item)
         state = {"data_scope": ALLOWED_SCOPE, "profile": remote_profile_context(profile), "candidate": remote_card(card)}
         qs = questions_for(profile, card)
-        requests.append({"model": model, "state": state, "questions": qs})
-        if read_cached_response(lookup_dir, model, state, qs)[0] is not None:
+        is_cached = read_cached_response(lookup_dir, model, state, qs)[0] is not None
+        if is_cached:
             cached_ids.append(card["id"])
+            requests.append({"model": model, "state": state, "questions": qs})
+        elif limit is not None and planned_remote >= limit:
+            deferred.append(card["id"])
         else:
             est = _estimate_input_tokens(state, qs, model)
             if max_input_tokens is not None and est_remote_tokens + est > max_input_tokens:
                 budget_deferred.append(card["id"])
             else:
+                planned_remote += 1
                 est_remote_tokens += est
+                requests.append({"model": model, "state": state, "questions": qs})
     plan = {"schema_version": "paper-radar-jev-plan-v1", "network_calls": 0,
-            "cached_ids": cached_ids, "planned_remote_calls": len(items) - len(cached_ids) - len(budget_deferred),
+            "cached_ids": cached_ids, "planned_remote_calls": planned_remote,
             "estimated_remote_input_tokens": est_remote_tokens, "budget_deferred": budget_deferred,
             "requests": requests, "skipped": skipped, "deferred": deferred}
     if max_input_tokens is not None:
@@ -654,7 +730,13 @@ def run_rank(config, profile, candidates, out_dir, limit=None, client=None, seen
     quota = _QuotaGate(max_requests=limit, max_input_tokens=max_input_tokens)
     scheduled, deferred = [], []
     for candidate in all_eligible:
-        scheduled.append(candidate) if quota.reserve_request() else deferred.append(candidate["id"])
+        card = public_candidate_card(candidate)
+        state = {"data_scope": config["scope"], "profile": remote_profile_context(profile), "candidate": remote_card(card)}
+        is_cached = read_cached_response(out_dir, config["model"], state, questions_for(profile, card))[0] is not None
+        if is_cached or quota.reserve_request():
+            scheduled.append(candidate)
+        else:
+            deferred.append(candidate["id"])
     own_client = client is None
     client = client or JevClient(config)
     records, order_index, budget_deferred = [], {}, []
@@ -722,6 +804,33 @@ def run_rank(config, profile, candidates, out_dir, limit=None, client=None, seen
         if own_client and hasattr(client, "close"): client.close()
         write_json(run, path)
     return run, path
+
+
+def audit_claims(client, picks, pool_by_id):
+    """Advisory exit probe checking pick rationales strictly against public metadata/abstracts."""
+    instr = (
+        "Strictly audit DraftClaim against ONLY the provided Title, Venue, Date, Type, and Abstract. "
+        "Flag ANY subtle factual, quantitative, qualifier, study-design, epistemic-strength (e.g., 'might be inflated' -> 'proves inflated'), "
+        "exact-name, bound ('over 72.36%' -> '72.36%'), or scope error. "
+        "Answer high probability (closer to 1.0) if ANY unsupported/altered claim exists; low probability (closer to 0.0) if faithful."
+    )
+    items, flagged = [], 0
+    for pick in picks:
+        src = pool_by_id.get(pick.get("id"))
+        if not src or not (src.get("abstract") or "").strip():
+            items.append({"id": pick.get("id"), "status": "skipped_no_abstract", "p_unsupported": None, "flagged": False})
+            continue
+        claim = " ".join(str(pick.get(k) or "").strip() for k in ("why", "isomorphism", "canonical_basis") if pick.get(k))
+        note = (f"Title: {src.get('title')}\nVenue: {src.get('venue')} | Date: {src.get('publication_date') or src.get('year')} | "
+                f"Type: {src.get('type')}\nAbstract: {' '.join(str(src.get('abstract')).split())}\n\nDraftClaim: {claim}")
+        resp, _ = client.evaluate({"note": note}, {"unsupported": {"type": "noul", "instructions": instr}})
+        p = (resp.get("answers") or {}).get("unsupported", {}).get("noul")
+        is_flag = finite_number(p, 0, 1) and float(p) >= 0.5
+        flagged += int(is_flag)
+        items.append({"id": pick.get("id"), "status": "ok", "model": resp.get("model"),
+                      "p_unsupported": round(float(p), 4) if finite_number(p, 0, 1) else None, "flagged": is_flag})
+    return {"schema_version": "bear-paper-pick-claim-audit-v1", "model": client.config["model"],
+            "flagged_count": flagged, "items": items}
 
 
 def main(argv=None):

@@ -505,5 +505,38 @@ class FetchRegressionTests(unittest.TestCase):
             self.assertEqual(after_enrich["W_noabs"]["abstract_language"], "en")
 
 
+    def test_archive_protects_multichannel_and_prioritizes_excludes_plus_inproceedings_and_recipes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            d = Path(directory)
+            cpath = d / "candidates.json"
+            fetch.write_json([], str(d / "seen.json"))
+            fetch.write_json([
+                {"id": "W_promoted", "year": 2012, "channel": "search:old", "channels": ["search:old", "cites:W0"]},
+                {"id": "W_excl", "year": 2026, "channel": "cites:W0", "channels": ["cites:W0"]},
+                {"id": "W_pure_search", "year": 2020, "channel": "search:x", "channels": ["search:x"]},
+            ], str(cpath))
+            fetch.archive_pool(str(cpath), maximum=2, exclude_ids={"W_excl"})
+            active = json.loads(cpath.read_text(encoding="utf-8"))
+            self.assertEqual({x["id"] for x in active}, {"W_promoted", "W_pure_search"})
+
+            bib = fetch.bibtex_record({"id": "W_conf", "title": "Conf Paper", "authors": ["Grace Hopper"], "year": 2025,
+                                       "type": "proceedings-article", "venue": "NeurIPS 2025", "doi": "10.1000/c"})
+            self.assertTrue(bib.startswith("@inproceedings{"))
+            self.assertIn("booktitle = {NeurIPS 2025}", bib)
+
+            import profile_snapshot
+            prof_path = d / "profile.json"
+            profile_snapshot.main(["create", "--line", "t", "--seed", "W1", "--seed", "W2",
+                                   "--axis", "a=desc a", "--axis", "b=desc b", "--logical-form", "test form", "--out", str(prof_path)])
+            profile_snapshot.main(["update", str(prof_path), "--lookback-days", "14",
+                                   "--remove-seed", "W2", "--remove-axis", "b",
+                                   "--add-query", "MOF DFT", "--add-author", "A123"])
+            updated = profile_snapshot.read_profile(prof_path)
+            self.assertEqual(updated["seed_ids"], ["W1"])
+            self.assertEqual([a["id"] for a in updated["positive_axes"]], ["a"])
+            self.assertEqual(updated["selection_policy"]["lookback_days"], 14)
+            self.assertEqual(updated["search_recipes"], {"queries": ["MOF DFT"], "author_ids": ["A123"]})
+
+
 if __name__ == "__main__":
     unittest.main()
