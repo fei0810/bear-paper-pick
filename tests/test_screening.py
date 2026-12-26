@@ -448,6 +448,18 @@ class ScreeningTests(unittest.TestCase):
             self.assertNotIn("。。", digest_md)
             self.assertLess(digest_md.index("## 核心近邻"), digest_md.index("## 方法与审计记录"))
 
+    def test_cross_domain_pre_window_pick_requires_screening_note(self):
+        profile = copy.deepcopy(PROFILE)
+        profile["selection_policy"] = {"recent_since": "2026-07-01", "max_per_seed": 2}
+        profile["layer_targets"] = {"core": "0-2", "adjacent": "0-2", "cross_domain": "1-2", "canonical": "0-2"}
+        pool = [candidate("W_old_xd", publication_date="2024-01-01", year=2024)]
+        base_sel = {"line": "test", "run_id": "xd1", "as_of": "2026-09-29",
+                    "picks": [{"id": "W_old_xd", "layer": "cross_domain", "why": "Execution eval.", "isomorphism": "Action -> OS -> eval script."}]}
+        errs_no_note = sift.validate(base_sel, pool, profile, set(), [])
+        self.assertTrue(any("跨域条目早于本期时间窗" in e for e in errs_no_note), errs_no_note)
+        with_note = dict(base_sel, picks=[dict(base_sel["picks"][0], screening_note="2024 跨操作系统执行判定奠基基准，池内无更新的同构环境工作")])
+        self.assertEqual(sift.validate(with_note, pool, profile, set(), []), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@
 
 打通次周持续追更与反馈闭环：`fetch.py seen feedback` 支持 `--note` 记录赞踩原因，并在下一期 `review.md` 顶部自动生成只读 `## 历史反馈参考`；`profile_snapshot.py` 新增 `update` 子命令支持原地推进 `--recent-since`、增删种子与更新研究轴；`sift.py` 预排优先保障 `recent_since` 窗口内新作与经典回溯通道候选，`sift.py screen` 新增 `--fresh` 仅评估往期完整运行尚未覆盖的新候选；新增零网络调用的 `sift.py status`（别名 `doctor`）汇总配置、活跃候选与反馈状态。
 
-根据计算机软件工程智能体方向洁净环境双期实测暴露的真实摩擦完成四项修复：`fetch.py verify` 新增 DataCite 官方接口支持（直连核验 `10.48550/`、`10.5281/`、`10.17605/` 等预印本/制品 DOI，并对其他 Crossref `HTTP 404` 自动回退 DataCite，覆盖计算机会议集 DOI），失败时明确指出具体候选 ID 与 DOI；`fetch.py` 任意子命令位置均支持 `-h`/`--help`；`fetch.py pool archive` 新增 `--dry-run` 归档预览；全部入口脚本补齐 `python3 -I` 隔离模式同目录导入兼容。
+根据计算机软件工程智能体方向洁净环境双期实测暴露的真实摩擦与三路异构模型同池双盲评审共识完成闭环改进：`fetch.py verify` 新增 DataCite 官方接口支持（直连核验 `10.48550/`、`10.5281/`、`10.17605/` 等预印本/制品 DOI，并对其他 Crossref `HTTP 404` 自动回退 DataCite），失败时明确指出具体候选 ID 与 DOI；`fetch.py` 任意子命令位置均支持 `-h`/`--help`；`fetch.py pool archive` 新增 `--dry-run` 归档预览；全部入口脚本补齐 `python3 -I` 隔离模式导入兼容；`sift.py validate` 要求早于 `recent_since` 的跨域条目显式填写 `screening_note` 说明跨期采用依据；`SKILL.md` 明确既有基准审计优先归入 `adjacent` 以保障 `core` 方法密度，并要求推荐理由的范围限定与发表时序严格锚定元数据及摘要字面证据。
 
 ## 未发布：阶段 B 单阶段载荷瘦身、稳健连接池与权威补全
 

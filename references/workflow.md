@@ -57,7 +57,7 @@ python3 scripts/sift.py screen --pool "$LINE/candidates.json" --profile "$LINE/p
 
 ## 选题文件
 
-`profile_snapshot.json` 的 `layer_targets` 控制每层配额。可增加 `selection_policy`，例如 `{"recent_since":"2026-07-01","max_per_seed":2}`。recent_since 只约束近邻与相邻；跨域和经典允许跨时间回溯。已发表日期必须不晚于本期 as_of。旧数据只有年份时会明确显示“仅年份”；需要确认本期资格时，缺完整日期会被拒绝。
+`profile_snapshot.json` 的 `layer_targets` 控制每层配额。可增加 `selection_policy`，例如 `{"recent_since":"2026-07-01","max_per_seed":2}`。`recent_since` 硬性约束近邻与相邻；经典允许跨时间回溯；跨域优先选时间窗内实证工作，若确需跨期采用早于 `recent_since` 的异域工作，须在对应 pick 中填写 `screening_note` 说明跨期采用依据。已发表日期必须不晚于本期 as_of。旧数据只有年份时会明确显示“仅年份”；需要确认本期资格时，缺完整日期会被拒绝。
 
 ```json
 {

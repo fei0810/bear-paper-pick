@@ -105,6 +105,7 @@ def validate(selection, pool, profile, seeds, seen, packet=None):
         if item.get("is_retracted") or item.get("metadata_conflict"):
             errors.append(f"{paper_id}: 元数据风险未解决")
         publication = item.get("publication_date")
+        has_note = bool(str(pick.get("screening_note") or "").strip())
         if window and layer in {"core", "adjacent"} and item.get("date_precision") == "unknown":
             errors.append(f"{paper_id}: 核验未获得完整日期，无法确认本期资格")
         if publication:
@@ -113,10 +114,14 @@ def validate(selection, pool, profile, seeds, seen, packet=None):
                 if date > cutoff: errors.append(f"{paper_id}: 发表日期晚于截止日")
                 if layer in {"core", "adjacent"} and window and publication < window:
                     errors.append(f"{paper_id}: 不在本期时间窗")
+                if layer == "cross_domain" and window and publication < window and not has_note:
+                    errors.append(f"{paper_id}: 跨域条目早于本期时间窗，须在 screening_note 说明跨期采用依据")
             except ValueError:
                 errors.append(f"{paper_id}: 无效发表日期")
         elif window and layer in {"core", "adjacent"}:
             errors.append(f"{paper_id}: 缺完整日期，无法确认本期资格")
+        elif layer == "cross_domain" and window and (not isinstance(item.get("year"), int) or item["year"] < int(window[:4])) and not has_note:
+            errors.append(f"{paper_id}: 跨域条目早于本期时间窗或缺完整日期，须在 screening_note 说明跨期采用依据")
         elif isinstance(item.get("year"), int) and item["year"] > cutoff.year:
             errors.append(f"{paper_id}: 年份晚于截止年")
         for seed in set(item.get("cites_seeds") or filter(None, [item.get("cites_seed")])):
@@ -165,7 +170,6 @@ def md(value):
 
 def _format_layer_channels(entries):
     parts, plain_counts = [], {}
-    plain_order = []
     for entry in entries:
         if entry["status"] == "skipped":
             parts.append(("raw", ("跳过：" + md(entry.get("reason") or "未说明原因")).rstrip("。.")))
@@ -173,12 +177,8 @@ def _format_layer_channels(entries):
             parts.append(("raw", f"{md(entry.get('channel') or '通道')} 失败（上游错误，非零结果）：{md(entry.get('error') or '请求未完成')}".rstrip("。.")))
         elif not entry.get("limits"):
             ch = entry["channel"]
-            if ch not in plain_counts:
-                plain_counts[ch] = [0, 0]
-                plain_order.append(ch)
-                parts.append(("plain", ch))
-            plain_counts[ch][0] += 1
-            plain_counts[ch][1] += entry.get("returned", 0)
+            if ch not in plain_counts: plain_counts[ch] = [0, 0]; parts.append(("plain", ch))
+            plain_counts[ch][0] += 1; plain_counts[ch][1] += entry.get("returned", 0)
         else:
             detail = f"{entry['channel']} 取回 {entry['returned']} 条"
             for limit in entry.get("limits", []):
