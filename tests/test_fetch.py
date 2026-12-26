@@ -187,6 +187,111 @@ class FetchRegressionTests(unittest.TestCase):
             Path(seen).write_text("{broken", encoding="utf-8")
             self.assertEqual(run_cli("seen", "list", seen).returncode, 65)
 
+    def test_s2_api_key_alias_fallback_and_precedence(self):
+        import config
+        with patch.dict(os.environ, {"S2_API_KEY": "alias-key"}, clear=True):
+            self.assertEqual(config.setting("SEMANTIC_SCHOLAR_API_KEY", aliases=("S2_API_KEY",)), "alias-key")
+        with patch.dict(os.environ, {"SEMANTIC_SCHOLAR_API_KEY": "primary-key", "S2_API_KEY": "alias-key"}, clear=True):
+            self.assertEqual(config.setting("SEMANTIC_SCHOLAR_API_KEY", aliases=("S2_API_KEY",)), "primary-key")
+
+    def test_report_written_on_upstream_failure_and_s2_skip_but_not_usage_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failed_report = Path(directory) / "failed.json"
+            skipped_report = Path(directory) / "skipped.json"
+            usage_report = Path(directory) / "usage.json"
+            err = urllib.error.HTTPError("https://api.openalex.org/works", 429, "Too Many Requests", {}, None)
+            with patch.object(fetch, "get", side_effect=err), self.assertRaises(urllib.error.HTTPError):
+                self.run_main("search", "test", "--report", str(failed_report))
+            report = json.loads(failed_report.read_text(encoding="utf-8"))
+            self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["returned"], 0)
+            self.assertEqual(report["error"], "HTTP 429")
+            with patch.dict(os.environ, {"SEMANTIC_SCHOLAR_API_KEY": "", "S2_API_KEY": ""}, clear=False), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    self.run_main("s2", "--pos", "W1", "--report", str(skipped_report))
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(json.loads(skipped_report.read_text(encoding="utf-8"))["status"], "skipped")
+            with self.assertRaises(fetch.UsageError):
+                self.run_main("search", "--report", str(usage_report))
+            self.assertFalse(usage_report.exists())
+
+    def test_work_batch_ids_and_from_file_import(self):
+        calls = []
+
+        def fake_get(url, headers=None):
+            calls.append(url)
+            if "ids.openalex" in url:
+                return {"results": [
+                    {"id": "https://openalex.org/W2", "display_name": "Paper Two"},
+                    {"id": "https://openalex.org/W1", "display_name": "Paper One"},
+                ]}
+            return {"id": "https://openalex.org/W3", "display_name": "Paper Three", "doi": "https://doi.org/10.1/three"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            id_file = Path(directory) / "discovery.json"
+            id_file.write_text(json.dumps({"schema_version": "bear-paper-pick-discovery-v1", "items": [{"id": "W1"}, {"id": "W2"}, {"doi": "10.1/three"}]}), encoding="utf-8")
+            pool = Path(directory) / "candidates.json"
+            with patch.object(fetch, "get", fake_get):
+                self.run_main("work", "--from-file", str(id_file), "--save", str(pool))
+            saved = json.loads(pool.read_text(encoding="utf-8"))
+            self.assertEqual([item["id"] for item in saved], ["W1", "W2", "W3"])
+            self.assertEqual(len(calls), 2)
+            self.assertIn("ids.openalex%3AW1%7CW2", calls[0])
+            # Text file with comments and missing W ID raises UpstreamError
+            txt_file = Path(directory) / "ids.txt"
+            txt_file.write_text("# comment\nW1\nW999\n", encoding="utf-8")
+            with patch.object(fetch, "get", lambda url, headers=None: {"results": [{"id": "https://openalex.org/W1", "display_name": "One"}]}):
+                with self.assertRaises(fetch.UpstreamError):
+                    self.run_main("work", "--from-file", str(txt_file))
+            # arXiv prefix & URL normalize to OpenAlex-resolvable DataCite DOI; missing file exits 65
+            self.assertEqual(fetch.norm_id("arXiv:2401.12345"), "doi:10.48550/arXiv.2401.12345")
+            self.assertEqual(fetch.norm_id("https://arxiv.org/abs/2401.12345v2"), "doi:10.48550/arXiv.2401.12345")
+            self.assertEqual(run_cli("work", "--from-file", str(Path(directory) / "missing.txt")).returncode, 65)
+
+    def test_refs_and_canon_use_select_only_on_first_hop_and_list_works_uses_200(self):
+        urls = []
+
+        def fake_get(url, headers=None):
+            urls.append(url)
+            if "select=id%2Creferenced_works" in url:
+                if "cites%3AW1" in url:
+                    return {"results": [{"id": "https://openalex.org/W10", "referenced_works": ["https://openalex.org/W99"]}]}
+                return {"id": "https://openalex.org/W1", "referenced_works": ["https://openalex.org/W99"]}
+            return {"meta": {"count": 1, "next_cursor": None}, "results": [{"id": "https://openalex.org/W99", "display_name": "Ref", "is_retracted": False, "language": "en"}]}
+
+        with patch.object(fetch, "get", fake_get):
+            self.run_main("refs", "W1")
+            self.run_main("canon", "W1")
+            fetch.list_works({"search": "x"}, 250)
+        self.assertIn("select=id%2Creferenced_works", urls[0])
+        self.assertNotIn("select=", urls[1])
+        self.assertIn("select=id%2Creferenced_works", urls[2])
+        self.assertNotIn("select=", urls[3])
+        self.assertIn("per-page=200", urls[4])
+
+    def test_profile_snapshot_selection_policy_flags(self):
+        import profile_snapshot
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "profile.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = profile_snapshot.main([
+                    "create", "--line", "demo", "--seed", "W1",
+                    "--axis", "method=Uses causal inference",
+                    "--logical-form", "Test causal generalization.",
+                    "--recent-since", "2026-07-01", "--max-per-seed", "3",
+                    "--out", str(out),
+                ])
+            self.assertEqual(rc, 0)
+            data = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(data["selection_policy"], {"recent_since": "2026-07-01", "max_per_seed": 3})
+            with contextlib.redirect_stderr(io.StringIO()):
+                bad_rc = profile_snapshot.main([
+                    "create", "--line", "demo", "--seed", "W1",
+                    "--axis", "method=Uses causal inference",
+                    "--logical-form", "Test.", "--max-per-seed", "0", "--out", str(out),
+                ])
+            self.assertEqual(bad_rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

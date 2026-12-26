@@ -136,7 +136,10 @@ def channel_summary(reports, skips):
         report = read(path)
         if report.get("schema_version") != "paper-radar-fetch-run-v1":
             raise ValueError("通道战报须来自 fetch.py --report")
-        result[layer].append({"channel": report["channel"], "status": report["status"], "returned": report["returned"], "run_id": report["run_id"], "source_hash": fingerprint(report), "requests": report.get("requests", []), "limits": report.get("limits", [])})
+        entry = {"channel": report["channel"], "status": report["status"], "returned": report.get("returned", 0), "run_id": report["run_id"], "source_hash": fingerprint(report), "requests": report.get("requests", []), "limits": report.get("limits", [])}
+        if report.get("error"): entry["error"] = report["error"]
+        if report.get("reason"): entry["reason"] = report["reason"]
+        result[layer].append(entry)
     for argument in skips:
         layer, reason = argument.split("=", 1)
         if layer not in result or not reason.strip(): raise ValueError("跳过须指定层和理由")
@@ -160,11 +163,14 @@ def render(selection, pool, profile, seeds, seen, channels, destination, packet=
     by_id = {p["id"]: p for p in pool}
     chosen = [by_id[p["id"]] for p in selection["picks"]]
     text = [f"# Bear Paper Pick：{md(selection['line'])}", "", f"截至 {selection['as_of']}，近邻与相邻窗口自 {profile.get('selection_policy', {}).get('recent_since') or '未指定'}。推荐理由由宿主 Agent 撰写，书目字段从冻结候选记录生成；摘要只支持相关性判断。", "", "## 通道战报", ""]
-    text[4:4] = ["## 筛选方式", "", md(screening.summary(packet)), ""]
+    text[4:4] = ["## 筛选方式", "", md(screening.summary(packet, pool=pool, seeds=seeds, seen=seen)), ""]
     for layer, entries in channels.items():
         parts = []
         for entry in entries:
-            if entry["status"] == "skipped": parts.append("跳过：" + md(entry["reason"]))
+            if entry["status"] == "skipped":
+                parts.append("跳过：" + md(entry.get("reason") or "未说明原因"))
+            elif entry["status"] == "failed":
+                parts.append(f"{md(entry.get('channel') or '通道')} 失败（上游错误，非零结果）：{md(entry.get('error') or '请求未完成')}")
             else:
                 detail = f"{entry['channel']} 取回 {entry['returned']} 条"
                 for limit in entry.get("limits", []):
@@ -175,6 +181,7 @@ def render(selection, pool, profile, seeds, seen, channels, destination, packet=
         text.append(f"{LAYERS[layer]}：{'；'.join(parts)}。")
         text.append("")
     text.extend(["各通道数量允许重叠；取回数不等于去重候选数或推荐数。", ""])
+    record_map = screening.records(packet)
     number = 0
     for layer, label in LAYERS.items():
         text.extend([f"## {label}", ""])
@@ -191,7 +198,7 @@ def render(selection, pool, profile, seeds, seen, channels, destination, packet=
             link = "https://doi.org/" + doi if doi else ("https://openalex.org/" + item['id'] if re.fullmatch(r"W\d+", item['id']) else None)
             if link: text.extend([f"[来源]({link})", ""])
             text.extend(["推荐理由：" + md(pick["why"]), ""])
-            for evidence in screening.pick_evidence(pick, packet):
+            for evidence in screening.pick_evidence(pick, packet, record_map=record_map, pool_by_id=by_id):
                 text.extend([md(evidence), ""])
             if layer == "cross_domain": text.extend(["同构与迁移边界：" + md(pick["isomorphism"]), ""])
             if layer == "canonical": text.extend(["经典依据：" + md(pick["canonical_basis"]), ""])
@@ -206,8 +213,9 @@ def render(selection, pool, profile, seeds, seen, channels, destination, packet=
     (destination / "references.bib").write_text(bib, encoding="utf-8")
     fetch.write_json(selection, destination / "selection.json")
     fetch.write_json(packet, destination / "screening.json")
-    receipt = {"schema_version": "bear-sift-delivery-v1", "created_at": fetch.utc_now(), "selection": selection,
-               "selected_metadata": chosen, "pool_hash": fingerprint(pool), "profile_hash": fingerprint(profile), "channels": channels,
+    receipt = {"schema_version": "bear-sift-delivery-v2", "created_at": fetch.utc_now(), "selection": selection,
+               "selected_metadata": chosen, "selected_metadata_hash": fingerprint(chosen),
+               "pool_snapshot_hash": fingerprint(pool), "profile_hash": fingerprint(profile), "channels": channels,
                "files": {name: hashlib.sha256((destination / name).read_bytes()).hexdigest() for name in ("digest.md", "references.bib", "selection.json", "screening.json")}}
     fetch.write_json(receipt, destination / "receipt.json")
     return receipt
@@ -216,8 +224,9 @@ def render(selection, pool, profile, seeds, seen, channels, destination, packet=
 def register(receipt_path, pool_path, profile_path):
     receipt_path = Path(receipt_path)
     receipt = read(receipt_path)
-    if receipt.get("schema_version") not in {"paper-radar-delivery-v1", "bear-sift-delivery-v1"}: raise ValueError("交付回执类型错误")
-    if receipt["schema_version"] == "bear-sift-delivery-v1" and set(receipt["files"]) != {"digest.md", "references.bib", "selection.json", "screening.json"}:
+    schema = receipt.get("schema_version")
+    if schema not in {"paper-radar-delivery-v1", "bear-sift-delivery-v1", "bear-sift-delivery-v2"}: raise ValueError("交付回执类型错误")
+    if schema in {"bear-sift-delivery-v1", "bear-sift-delivery-v2"} and set(receipt["files"]) != {"digest.md", "references.bib", "selection.json", "screening.json"}:
         raise ValueError("新回执缺少筛选证据或交付文件")
     for name, digest in receipt["files"].items():
         if name not in {"digest.md", "references.bib", "selection.json", "screening.json"}: raise ValueError("非法交付文件名")
@@ -230,14 +239,30 @@ def register(receipt_path, pool_path, profile_path):
     seen_path = Path(pool_path).parent / "seen.json"
     with fetch.locked(seen_path):
         pool, profile, seeds, seen = context(pool_path, profile_path)
-        if fingerprint(pool) != receipt["pool_hash"] or fingerprint(profile) != receipt["profile_hash"]:
+        if fingerprint(profile) != receipt["profile_hash"]:
             raise ValueError("候选池或画像已变化，须重新渲染")
+        by_id = {p["id"]: p for p in pool}
+        if schema in {"paper-radar-delivery-v1", "bear-sift-delivery-v1"}:
+            if fingerprint(pool) != receipt.get("pool_hash", receipt.get("pool_snapshot_hash")):
+                raise ValueError("候选池或画像已变化，须重新渲染")
+        else:
+            selected_meta = receipt.get("selected_metadata")
+            pick_ids = [p["id"] for p in selection.get("picks", []) if isinstance(p, dict) and "id" in p]
+            if (not isinstance(selected_meta, list) or fingerprint(selected_meta) != receipt.get("selected_metadata_hash")
+                    or [s.get("id") for s in selected_meta if isinstance(s, dict)] != pick_ids):
+                raise ValueError("回执书目快照损坏，须重新渲染")
+            for saved in selected_meta:
+                current = by_id.get(saved.get("id")) if isinstance(saved, dict) else None
+                if (current is None or current.get("is_retracted") or current.get("metadata_conflict")
+                        or fetch.doi_key(current.get("doi")) != fetch.doi_key(saved.get("doi"))
+                        or current.get("title") != saved.get("title") or current.get("year") != saved.get("year")
+                        or current.get("publication_date") != saved.get("publication_date")):
+                    raise ValueError("已选书目已变化或存在元数据风险，须重新渲染")
         previous = [x for x in seen if x.get("delivery") != token]
         packet = read(receipt_path.parent / "screening.json") if "screening.json" in receipt["files"] else None
         errors = validate(selection, pool, profile, seeds, previous, packet)
         if errors: raise ValueError("；".join(errors))
         existing = {x["id"] for x in seen}
-        by_id = {p["id"]: p for p in pool}
         for pick in selection["picks"]:
             item = by_id[pick["id"]]
             if item["id"] not in existing:
@@ -284,6 +309,7 @@ def screen(pool_path, profile_path, destination, mode="jev", reason=None, limit=
         config = jev_rank.load_config(env_file)
         # The product workflow always uses review. Direct jev_rank keeps shadow for comparisons.
         config["mode"] = "review"
+        jev_rank.run_plan(profile, ordered, destination, model=config["model"], limit=limit, seen=seen)
         run, _ = jev_rank.run_rank(config, profile, ordered, Path(pool_path).parent, limit=limit, client=client, seen=seen)
         packet = screening.make_packet(pool, profile, baseline[:limit], run=run)
     else:
@@ -292,20 +318,39 @@ def screen(pool_path, profile_path, destination, mode="jev", reason=None, limit=
     if errors: raise ValueError("；".join(errors))
     destination.mkdir(parents=True, exist_ok=True)
     fetch.write_json(packet, destination / "screening.json")
-    (destination / "review.md").write_text(screening.review_markdown(packet), encoding="utf-8")
+    (destination / "review.md").write_text(screening.review_markdown(packet, pool=pool, seeds=seeds, seen=seen), encoding="utf-8")
     return destination / "screening.json"
+
+
+def deliver(pool_path, profile_path, selection_path, screening_path, destination, reports, skips, *, skip_verify=False, raw_dir=None):
+    selection = read(selection_path)
+    pool, profile, seeds, seen = context(pool_path, profile_path)
+    if not skip_verify:
+        by_id = {p["id"]: p for p in pool}
+        picks = selection.get("picks", []) if isinstance(selection, dict) else []
+        to_verify = [p["id"] for p in picks if isinstance(p, dict) and p.get("id") in by_id
+                     and by_id[p["id"]].get("doi") and not by_id[p["id"]].get("metadata_verification")]
+        if to_verify:
+            prev_raw = fetch.RAW_DIR
+            fetch.RAW_DIR = raw_dir
+            try:
+                fetch.verify_metadata(str(pool_path), to_verify)
+            finally:
+                fetch.RAW_DIR = prev_raw
+            pool, profile, seeds, seen = context(pool_path, profile_path)
+    return render(selection, pool, profile, seeds, seen, channel_summary(reports, skips), destination, read(screening_path))
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("prerank", "screen", "validate", "render", "register"):
+    for name in ("prerank", "screen", "validate", "render", "deliver", "register"):
         command = sub.add_parser(name)
         command.add_argument("--pool", required=True)
         command.add_argument("--profile", required=True)
-        if name in {"validate", "render"}: command.add_argument("--selection", required=True)
-        if name in {"render", "prerank", "screen"}: command.add_argument("--out", required=True)
-        if name in {"validate", "render"}: command.add_argument("--screening", required=True)
+        if name in {"validate", "render", "deliver"}: command.add_argument("--selection", required=True)
+        if name in {"render", "deliver", "prerank", "screen"}: command.add_argument("--out", required=True)
+        if name in {"validate", "render", "deliver"}: command.add_argument("--screening", required=True)
         if name == "screen":
             command.add_argument("--mode", choices=("jev", "basic"), default="jev")
             command.add_argument("--reason")
@@ -314,31 +359,37 @@ def main(argv=None):
             command.add_argument("--env-file")
         if name == "prerank": command.add_argument("--top", type=int, default=40)
         if name == "register": command.add_argument("--receipt", required=True)
-        if name == "render":
+        if name in {"render", "deliver"}:
             command.add_argument("--channel-report", action="append", default=[])
             command.add_argument("--channel-skip", action="append", default=[])
+        if name == "deliver":
+            command.add_argument("--skip-verify", action="store_true")
+            command.add_argument("--raw-dir")
     args = parser.parse_args(argv)
     try:
-        pool, profile, seeds, seen = context(args.pool, args.profile)
         if args.command == "screen":
             path = screen(args.pool, args.profile, args.out, args.mode, args.reason, args.limit, args.plan_only, args.env_file)
             print(f"已生成 {path}")
         elif args.command == "prerank":
             if args.top < 1: raise ValueError("--top 须为正整数")
+            pool, profile, seeds, seen = context(args.pool, args.profile)
             fetch.write_json({"baseline_version": "lexical-channels-v1", "pool_hash": fingerprint(pool), "profile_hash": fingerprint(profile), "cards": prerank(pool, profile, seeds, seen, args.top)}, args.out)
         elif args.command == "register":
             print(f"已登记 {register(args.receipt, args.pool, args.profile)} 篇（重复运行幂等）")
+        elif args.command == "deliver":
+            deliver(args.pool, args.profile, args.selection, args.screening, args.out, args.channel_report, args.channel_skip, skip_verify=args.skip_verify, raw_dir=args.raw_dir)
+            print(f"已生成 digest.md、references.bib 和 receipt.json：{args.out}")
+        elif args.command == "render":
+            pool, profile, seeds, seen = context(args.pool, args.profile)
+            channels = channel_summary(args.channel_report, args.channel_skip)
+            render(read(args.selection), pool, profile, seeds, seen, channels, args.out, read(args.screening))
+            print(f"已生成 digest.md、references.bib 和 receipt.json：{args.out}")
         else:
-            selection = read(args.selection)
-            packet = read(args.screening)
-            errors = validate(selection, pool, profile, seeds, seen, packet)
+            pool, profile, seeds, seen = context(args.pool, args.profile)
+            errors = validate(read(args.selection), pool, profile, seeds, seen, read(args.screening))
             if errors: raise ValueError("；".join(errors))
-            if args.command == "render":
-                channels = channel_summary(args.channel_report, args.channel_skip)
-                render(selection, pool, profile, seeds, seen, channels, args.out, packet)
-                print(f"已生成 digest.md、references.bib 和 receipt.json：{args.out}")
-            else: print("选题校验通过")
-    except jev_rank.ApiError as error:
+            print("选题校验通过")
+    except (jev_rank.ApiError, fetch.UpstreamError, *fetch.NETWORK_ERRORS) as error:
         print(f"UPSTREAM: {error}", file=sys.stderr)
         return 3
     except jev_rank.ConfigError as error:

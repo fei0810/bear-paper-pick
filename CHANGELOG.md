@@ -1,5 +1,13 @@
 # 变更记录
 
+## 未发布：阶段 A 基础设施与契约修复
+
+新增 `bear-sift-screening-v2` 与 `bear-sift-delivery-v2` 契约，解耦整池 `pool_hash` 对 `fetch.py verify` 核验时间戳和无关候选新增的误锁死，同时保留 `bear-sift-screening-v1`、`bear-sift-delivery-v1` 与 `paper-radar-delivery-v1` 的完整兼容校验。`validate_picks` 仍强制核查入选条目的远程输入指纹、完整答案契约、重算排序与摘要引句一致性，并在摘要与 `digest.md` 中透明报告筛选后新增的未评估候选数。Jev 8 题问题集（`paper-radar-jev-v1`）、默认 `review` 模式与默认 `--limit 40` 保持不变。
+
+消除 `jev_rank.run_rank` 每篇重写整份运行文件的二次写放大，改为流式追加 `rank-run-*.jsonl` 并在收尾或中断时单次原子写出兼容的 `rank-run-*.json`（提供 `load_run_jsonl` 容错读取尾部截断并拒绝中间损坏）。同步消除 `screening.py` 循环内重复建索引、`sift.py` 重复读取上下文与校验，以及 `fetch._save_unlocked` 重复读 `seen.json` 与线性扫描去重。
+
+补齐 `S2_API_KEY` 配置别名回退与失败通道战报闭环：`fetch.py --report` 在上游失败（exit 3）与可选通道跳过（exit 2）时仍写出规范战报，`sift.py render` 将失败通道显式渲染为上游失败而非零结果。新增 `profile_snapshot.py create --recent-since/--max-per-seed`、`fetch.py work` 多 ID 批量查询与 `--from-file` 外部发现列表导入、OpenAlex `per-page=200` 与 `refs`/`canon` 首跳 `select=id,referenced_works`、`sift.py screen` 自动落盘 `send-plan-*.json`，以及串联核验与渲染的 `sift.py deliver` 子命令。
+
 ## 未发布：真实阅读场景的指令修订
 
 按维护者决定，用户配置 Jev 即启用研究任务内自动调用，取消首次、逐批和重试时的重复确认。将外发范围及费用说明前置到配置文档，明确本地 plan 是审计步骤，统一更新执行入口、使用说明与验收要求。宿主平台的独立权限检查仍生效。

@@ -8,17 +8,18 @@
 LINE=../bear-paper-pick-data/demo
 mkdir -p "$LINE"
 python3 scripts/fetch.py work W4392168151
+# 支持多 ID 批量核对或 `--from-file discovery.json` 导入外部检索发现的公开 DOI/W 号。
 # 核对真实来源后，将种子的 W 号与 DOI 写入 "$LINE/seeds.txt"。
 python3 scripts/profile_snapshot.py create --line demo \
   --seed W4392168151 --axis evaluation="Evaluate single-cell foundation models against simple baselines." \
   --logical-form "Test whether learned representations generalize under perturbations." \
+  --recent-since 2026-07-01 --max-per-seed 2 \
   --out "$LINE/profile_snapshot.json"
 python3 scripts/fetch.py seen init "$LINE/seen.json"
 python3 scripts/fetch.py cites W4392168151 --since 2026-07-01 --to 2026-09-29 --limit 50 \
   --save "$LINE/candidates.json" --raw-dir "$LINE/runs/raw" --report "$LINE/runs/core.json"
 python3 scripts/fetch.py search '"single-cell" AND "foundation model"' --since 2026-07-01 --to 2026-09-29 --limit 50 \
   --save "$LINE/candidates.json" --raw-dir "$LINE/runs/raw" --report "$LINE/runs/adjacent.json"
-python3 scripts/sift.py prerank --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" --out "$LINE/shortlist.json"
 ```
 
 日期只是可运行示例，每期使用实际窗口。跨域检索词来自画像的逻辑形，不硬加 LLM 等与领域无关的限定词。refs 最多解析 100 篇并按共引规则入池；canon 目前每个种子最多采样 100 篇施引文献，属于采样正典线索，不承诺完整引文网络。
@@ -29,11 +30,10 @@ python3 scripts/sift.py prerank --pool "$LINE/candidates.json" --profile "$LINE/
 
 ## Jev 主流程
 
-先读取 [Jev 策略](jev-policy.md)。设定本期输出目录；plan 只写本地预览，不要求 key，也不调用网络。下面两个命令使用相同候选、画像和上限。已有 Jev 配置时，Agent 核对预览后直接执行第二条命令，无需等待用户批准。
+先读取 [Jev 策略](jev-policy.md)。设定本期输出目录；`sift.py screen` 在真正调用 Jev 前会自动先在输出目录下写出 `runs/send-plan-*.json` 审计预览。若需要在无密钥或断网条件下单独预览，可运行 `--plan-only`（零网络、无需密钥）。已有 Jev 配置时，直接执行筛选命令，无需等待用户逐次批准。
 
 ```bash
 REVIEW="$LINE/review/2026-W40-r1"
-python3 scripts/sift.py screen --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" --out "$REVIEW" --limit 40 --plan-only
 python3 scripts/sift.py screen --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" --out "$REVIEW" --limit 40
 ```
 
@@ -72,19 +72,17 @@ python3 scripts/sift.py screen --pool "$LINE/candidates.json" --profile "$LINE/p
 ## 书目核验、校验、渲染、登记
 
 ```bash
-# 先核对拟选条目的 DOI、题名和完整日期，保留 OpenAlex 原字段。
-python3 scripts/fetch.py verify "$LINE/candidates.json" W4412929241 --raw-dir "$LINE/runs/verification"
-# verify 若改变候选字段，使用新 REVIEW 目录重新 screen，更新绑定。
-python3 scripts/sift.py validate --screening "$REVIEW/screening.json" --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" --selection "$LINE/selection.json"
-python3 scripts/sift.py render --screening "$REVIEW/screening.json" --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" \
-  --selection "$LINE/selection.json" --out "$LINE/digest/2026-W40" \
+# 推荐：deliver 串联未核验入选条目的 Crossref verify、重新加载候选池、validate 与 render。
+# 若已核验或需离线渲染，追加 --skip-verify；若 verify 跨年改变了某入选条目年份，需使用新 REVIEW 目录重筛。
+python3 scripts/sift.py deliver --screening "$REVIEW/screening.json" --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" \
+  --selection "$LINE/selection.json" --out "$LINE/digest/2026-W40" --raw-dir "$LINE/runs/verification" \
   --channel-report core="$LINE/runs/core.json" --channel-report adjacent="$LINE/runs/adjacent.json" \
   --channel-skip 'cross_domain=本期未找到可核验同构候选' --channel-skip 'canonical=本期未刷新经典通道'
 # 检查 digest.md、references.bib 和来源链接并交付后登记。
 python3 scripts/sift.py register --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" --receipt "$LINE/digest/2026-W40/receipt.json"
 ```
 
-每层可以传多个真实 fetch 报告；未运行或失败的通道用 `--channel-skip 层=真实原因`。战报展示通道取回量及截断信息，不把相加结果称为去重量。render 拒绝覆盖已有目录；需要修改时使用新的期次修订目录。回执绑定候选池、画像、screening.json 和交付文件哈希，之后发生变化应重新渲染，不能拿旧回执登记新内容。register 从池里取标题，不接受模型重新输入标题。
+每层可以传多个真实 fetch 报告；上游失败时 `fetch.py --report` 会写出 `status="failed"` 报告，`render` 会显式展示为上游失败而非零结果；未运行的通道用 `--channel-skip 层=真实原因`。战报展示通道取回量及截断信息，不把相加结果称为去重量。render 和 deliver 均拒绝覆盖已有目录；需要修改时使用新的期次修订目录。新回执 `bear-sift-delivery-v2` 绑定入选书目快照哈希、画像哈希、screening.json 和交付文件哈希，并复核入选条目未撤稿且无身份冲突；仅池内新增未评估候选不再迫使重筛，但会在摘要中如实标注未评估新增数。register 从池里取标题，不接受模型重新输入标题。
 
 seen 是推送状态的唯一来源，候选池可以保留已推条目作为历史。prerank、Jev preflight 和最终 validate 都重新剔除已推，避免同时维护两个不同步的 status 字段。profile_snapshot 的 seed_ids 与 seeds.txt 取并集剔除：seed_ids 是画像的种子引用，seeds.txt 是经过人工确认的跨源版本注册表。
 

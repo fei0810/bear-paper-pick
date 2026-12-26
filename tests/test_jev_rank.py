@@ -198,6 +198,35 @@ class JevRankTests(unittest.TestCase):
         stamp = dt.datetime.strptime(name.split("-")[2], "%Y%m%dT%H%M%SZ").replace(tzinfo=dt.timezone.utc)
         self.assertLessEqual(abs((stamp - before).total_seconds()), 5)
 
+    def test_run_rank_streams_jsonl_and_writes_summary_json_once(self):
+        items = [candidate("W1"), candidate("W2"), candidate("W3")]
+        run_writes = []
+        real_write = jev_rank.write_json
+
+        def spy_write(value, path):
+            if "rank-run-" in str(path):
+                run_writes.append(str(path))
+            return real_write(value, path)
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(jev_rank, "write_json", side_effect=spy_write):
+            run, path = jev_rank.run_rank(CONFIG, PROFILE, items, directory, client=FakeClient())
+            jsonl_path = path.with_suffix(".jsonl")
+            self.assertTrue(jsonl_path.exists())
+            recovered = jev_rank.load_run_jsonl(jsonl_path)
+        self.assertEqual(len(run_writes), 1)
+        self.assertEqual([r["candidate_id"] for r in recovered], ["W1", "W2", "W3"])
+        self.assertEqual(len(run["records"]), 3)
+
+    def test_load_run_jsonl_recovers_truncated_tail_and_rejects_middle_corruption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            truncated = Path(directory) / "tail.jsonl"
+            truncated.write_text('{"candidate_id":"W1"}\n{"candidate_id":"W2"}\n{"candidate_id":"W3", "trun', encoding="utf-8")
+            self.assertEqual([r["candidate_id"] for r in jev_rank.load_run_jsonl(truncated)], ["W1", "W2"])
+            corrupt_mid = Path(directory) / "mid.jsonl"
+            corrupt_mid.write_text('{"candidate_id":"W1"}\n{broken\n{"candidate_id":"W3"}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "第 2 行损坏"):
+                jev_rank.load_run_jsonl(corrupt_mid)
+
 
 if __name__ == "__main__":
     unittest.main()

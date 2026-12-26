@@ -15,7 +15,7 @@
 Windows 没有 fcntl，那里仍须串行。
 
 用法:
-  work <doi|Wid> [--save F]                       单篇详情，--save 追加候选池
+  work <doi|Wid> [id...] [--from-file F] [--save F] 单篇或批量详情，--save 追加候选池
   search <词...> [--since D] [--to D] [--limit N] [--save F]
   cites <Wid> [--since D] [--to D] [--limit N] [--noabstract] [--save F]
                                                   施引查询，--save 时记录 cites_seed
@@ -160,7 +160,7 @@ def list_works(params, limit):
     total = 0
     while len(results) < limit and cursor and cursor not in seen:
         seen.add(cursor)
-        query = {**params, "cursor": cursor, "per-page": min(100, limit - len(results))}
+        query = {**params, "cursor": cursor, "per-page": min(200, limit - len(results))}
         page = get(BASE + "/works?" + urllib.parse.urlencode(query))
         total = page["meta"]["count"]
         results.extend(page.get("results", []))
@@ -177,6 +177,10 @@ def norm_id(s):
     for pre in ("https://doi.org/", "http://doi.org/", "doi:", "DOI:",
                 "https://openalex.org/", "http://openalex.org/"):
         if s.lower().startswith(pre.lower()): s = s[len(pre):]
+    low = s.lower()
+    for pre in ("https://arxiv.org/abs/", "http://arxiv.org/abs/", "arxiv:"):
+        if low.startswith(pre):
+            return "doi:10.48550/arXiv." + re.sub(r"v\d+$", "", s[len(pre):])
     if s.startswith("10."): return f"doi:{s}"
     return s
 
@@ -282,32 +286,35 @@ def save(records, path):
 
 def _save_unlocked(records, path):
     cand = load_list(path, "candidates.json")
-    seen_ids, seen_dois = set(), set()
     seen_path = os.path.join(os.path.dirname(path) or ".", "seen.json")
-    if os.path.exists(seen_path):
-        seen_state = load_list(seen_path, "seen.json")
-        seen_ids = {e["id"] for e in seen_state if "id" in e}
-        seen_dois = {doi_key(e.get("doi")) for e in seen_state if doi_key(e.get("doi"))}
+    seen_state = load_list(seen_path, "seen.json") if os.path.exists(seen_path) else []
     seed_ids, seed_dois = seed_identity(os.path.dirname(path) or ".")
     seed_keys = set().union(*(identity_keys(x) for x in seed_ids | seed_dois))
-    seen_keys = set().union(*(identity_keys(x) for x in load_list(seen_path, "seen.json")))
-    have = {c["id"] for c in cand}
-    have_dois = {doi_key(c.get("doi")) for c in cand if doi_key(c.get("doi"))}
+    seen_keys = set().union(*(identity_keys(x) for x in seen_state))
+    by_key = {}
+    for item in cand:
+        for key in identity_keys(item):
+            by_key.setdefault(key, item)
     dup = seen = sd = added = 0
     for r in records:
-        if identity_keys(r) & seed_keys: sd += 1
-        elif identity_keys(r) & seen_keys: seen += 1
-        elif any(identity_keys(r) & identity_keys(c) for c in cand):
-            existing = next(c for c in cand if identity_keys(r) & identity_keys(c))
-            merge_provenance(existing, r)
-            dup += 1
+        keys = identity_keys(r)
+        if keys & seed_keys:
+            sd += 1
+        elif keys & seen_keys:
+            seen += 1
         else:
-            merge_provenance(r, r)
-            cand.append(r)
-            have.add(r["id"])
-            if doi_key(r.get("doi")):
-                have_dois.add(doi_key(r["doi"]))
-            added += 1
+            existing = next((by_key[k] for k in keys if k in by_key), None)
+            if existing is not None:
+                merge_provenance(existing, r)
+                for key in identity_keys(existing) | keys:
+                    by_key[key] = existing
+                dup += 1
+            else:
+                merge_provenance(r, r)
+                cand.append(r)
+                for key in keys:
+                    by_key[key] = r
+                added += 1
     write_json(cand, path)
     warn = "｜⚠ 池超 300，须按规则 8 归档并在战报注明" if len(cand) > 300 else ""
     print(f"# 新增 {added}｜重复跳过 {dup}｜已推剔除 {seen}｜种子剔除 {sd}｜候选池现存 {len(cand)}{warn}")
@@ -452,8 +459,85 @@ def _archive_pool_unlocked(path, maximum):
     suffix = "；仍超上限，需人工判断未归档通道" if remaining > maximum else ""
     print(f"# 已归档 {len(archived)} 条 → {archive_path}｜活跃池 {remaining}{suffix}")
 
+def read_id_file(path):
+    """Read newline-delimited IDs/DOIs or JSON list / {'items': [...]} discovery export."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError as error:
+        raise StateError(f"无法读取输入文件：{path}") from error
+    stripped = text.strip()
+    if not stripped:
+        raise StateError(f"输入文件为空：{path}")
+    if stripped[0] in "[{":
+        try:
+            data = json.loads(stripped)
+        except json.JSONDecodeError as error:
+            raise StateError(f"输入 JSON 无法解析：{path}") from error
+        items = data.get("items") if isinstance(data, dict) else data
+        if not isinstance(items, list):
+            raise StateError(f"JSON 导入文件须为数组或含 items 数组的对象：{path}")
+        out = []
+        for entry in items:
+            if isinstance(entry, str) and entry.strip():
+                out.append(entry.strip())
+            elif isinstance(entry, dict):
+                val = entry.get("id") or entry.get("doi")
+                if isinstance(val, str) and val.strip():
+                    out.append(val.strip())
+        if not out:
+            raise StateError(f"JSON 导入文件未包含有效 id 或 doi：{path}")
+        return out
+    ids = []
+    for line in text.splitlines():
+        ids.extend(line.split("#", 1)[0].split())
+    if not ids:
+        raise StateError(f"输入文件未包含有效标识：{path}")
+    return ids
+
+
+def _fetch_works_ordered(raw_ids, select=None):
+    """Fetch works preserving input order; batch pure W-IDs (<=50/call) and detect missing IDs."""
+    ordered = list(dict.fromkeys(norm_id(x) for x in raw_ids))
+    w_ids = [nid for nid in ordered if re.fullmatch(r"W\d+", nid)]
+    fetched = {}
+    if len(w_ids) > 1:
+        for start in range(0, len(w_ids), 50):
+            chunk = w_ids[start:start + 50]
+            params = {"filter": "ids.openalex:" + "|".join(chunk), "per-page": len(chunk)}
+            if select:
+                params["select"] = select
+            results = get(f"{BASE}/works?{urllib.parse.urlencode(params)}").get("results", [])
+            for w in results:
+                fetched[w["id"].split("/")[-1]] = w
+            missing = [wid for wid in chunk if wid not in fetched]
+            if missing:
+                raise UpstreamError("OpenAlex 批量查询缺少 ID：" + ", ".join(missing))
+    for nid in ordered:
+        if nid not in fetched:
+            suffix = f"?{urllib.parse.urlencode({'select': select})}" if select else ""
+            fetched[nid] = get(f"{BASE}/works/{nid}{suffix}")
+    return [fetched[nid] for nid in ordered]
+
+
+def _sanitize_error(error):
+    if isinstance(error, urllib.error.HTTPError):
+        return f"HTTP {error.code}"
+    return re.sub(r"https?://\S+", "<url>", f"{type(error).__name__}: {error}")[:200]
+
+
+def _write_report(report_path, cmd, status, returned=0, **extra):
+    if not report_path:
+        return
+    payload = {"schema_version": "paper-radar-fetch-run-v1", "run_id": RUN_ID, "created_at": utc_now(),
+               "channel": cmd, "status": status, "returned": returned, "requests": REQUEST_LOG, "limits": LIMIT_NOTES}
+    payload.update(extra)
+    write_json(payload, report_path)
+
+
 def main():
-    global RAW_DIR
+    global RAW_DIR, RUN_ID
+    RUN_ID = uuid.uuid4().hex
+    RAW_DIR = None
     REQUEST_LOG.clear()
     LIMIT_NOTES.clear()
     args = sys.argv[1:]
@@ -461,7 +545,7 @@ def main():
         print(__doc__); return
     if not args: print(__doc__); return
     cmd, rest = args[0], args[1:]
-    valid_flags = {"--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--noabstract", "--verbose", "--force"}
+    valid_flags = {"--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--noabstract", "--verbose", "--force"}
     unknown = [x for x in rest if x.startswith("--") and x not in valid_flags]
     if unknown: raise UsageError("未知参数：" + ", ".join(unknown))
     def opt(n, d=None):
@@ -479,7 +563,7 @@ def main():
             raise UsageError(f"{n} 需要整数，收到 {value!r}") from None
     def words():
         out, skip_next = [], False
-        val_flags = ("--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir")
+        val_flags = ("--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file")
         for a in rest:
             if skip_next: skip_next = False; continue
             if a in val_flags: skip_next = True; continue
@@ -497,6 +581,7 @@ def main():
         return w
     since, to, limit = opt("--since"), opt("--to"), int_opt("--limit", "25")
     save_path = opt("--save")
+    report_path = opt("--report")
     if limit < 1 or limit > 5000:
         raise UsageError("--limit 必须在 1 到 5000 之间")
     RAW_DIR = opt("--raw-dir")
@@ -514,234 +599,253 @@ def main():
     out = []
     returned_count = None
 
-    if cmd == "verify":
-        positional = need_words("候选池路径与至少一个候选 ID")
-        if len(positional) < 2:
-            raise UsageError("用法: verify candidates.json ID [ID...]")
-        out = verify_metadata(positional[0], positional[1:])
-    elif cmd == "work":
-        first_arg("DOI 或 OpenAlex ID")
-        rec = record(get(f"{BASE}/works/{norm_id(rest[0])}"), "work")
-        display(brief(rec)); out = [rec]
-    elif cmd == "search":
-        terms = need_words("检索词")
-        filters = []
-        if since: filters.append(f"from_publication_date:{since}")
-        elif opt("--min-year"): filters.append(f"from_publication_date:{opt('--min-year')}-01-01")
-        if to: filters.append(f"to_publication_date:{to}")
-        params = {"search": " ".join(terms)}
-        if filters: params["filter"] = ",".join(filters)
-        d = list_works(params, limit)
-        print(f"# 命中 {d['meta']['count']}，显示 {len(d['results'])}")
-        for w in d["results"]:
-            r = record(w, f"search:{' '.join(words())}")
-            display(brief(r, "--noabstract" not in rest)); display("---"); out.append(r)
-    elif cmd == "cites":
-        seed = norm_id(first_arg("种子 OpenAlex ID"))
-        filt = f"cites:{seed}"
-        if since: filt += f",from_publication_date:{since}"
-        if to: filt += f",to_publication_date:{to}"
-        d = list_works({"filter": filt, "sort": "publication_date:desc"}, limit)
-        print(f"# 命中 {d['meta']['count']}，显示 {len(d['results'])}")
-        for w in d["results"]:
-            r = record(w, f"cites:{seed}")
-            r["cites_seed"] = seed
-            display(brief(r, "--noabstract" not in rest) + f"\ncites_seed: {seed}"); display("---"); out.append(r)
-    elif cmd == "author":
-        w = need_words("作者姓名或 OpenAlex 作者 ID")
-        nid = norm_id(w[0]) if len(w) == 1 else ""
-        if nid.startswith("A") and nid[1:].isdigit():
-            a = get(f"{BASE}/authors/{nid}")
-            insts = a.get("last_known_institutions") or []
-            print(f"{a['id'].split('/')[-1]} | {a['display_name']} | works:{a.get('works_count')} | cites:{a.get('cited_by_count')} | h:{(a.get('summary_stats') or {}).get('h_index')}")
-            print("现机构:", "; ".join(i.get("display_name", "-") for i in insts) or "-")
-            affs = {}
-            for af in a.get("affiliations") or []:
-                nm = af["institution"]["display_name"]; ys = af.get("years") or []
-                if nm not in affs or (ys and min(ys) < affs[nm][0]):
-                    affs[nm] = (min(ys), max(ys)) if ys else None
-            for k, v in sorted(affs.items()):
-                print(f"  履历: {k} ({v[0]}–{v[1]})" if v else f"  履历: {k}")
-            top = get(f"{BASE}/works?{urllib.parse.urlencode({'filter': f'author.id:{nid}', 'sort': 'cited_by_count:desc', 'per-page': 3, 'select': 'id,display_name,publication_date,cited_by_count'})}")
-            for w2 in top.get("results", []):
-                print(f"  代表作: {w2['publication_date']} | {w2['display_name'][:70]} | cites {w2['cited_by_count']}")
-        else:
-            d = get(f"{BASE}/authors?{urllib.parse.urlencode({'search': ' '.join(w)})}")
-            for a in d["results"][:5]:
-                insts = a.get("last_known_institutions") or []
-                print(f"{a['id'].split('/')[-1]} | {a['display_name']} | works:{a.get('works_count')} | {insts[0].get('display_name','-') if insts else '-'}")
-    elif cmd == "authorworks":
-        filt = f"author.id:{norm_id(first_arg('OpenAlex 作者 ID'))}"
-        if since: filt += f",from_publication_date:{since}"
-        d = list_works({"filter": filt, "sort": "publication_date:desc"}, limit)
-        print(f"# 命中 {d['meta']['count']}，显示 {len(d['results'])}")
-        for w in d["results"]:
-            r = record(w, f"authorworks:{rest[0]}")
-            display(brief(r, "--noabstract" not in rest)); display("---"); out.append(r)
-    elif cmd == "s2":
-        from config import setting
-        key = setting("SEMANTIC_SCHOLAR_API_KEY")
-        if not key:
-            print("ERROR: S2 推荐端点需要 API key（环境变量 SEMANTIC_SCHOLAR_API_KEY）；无 key 战报记「跳过」", file=sys.stderr)
-            sys.exit(2)
-        pos = opt("--pos", ""); neg = opt("--neg", "")
-        if not pos:
-            raise UsageError("s2 需要 --pos id[,id...]")
-        fields = "title,abstract,year,venue,externalIds,authors"
-        hdr = {"x-api-key": key}
-        urls = [f"{S2BASE}/recommendations/v1/papers/forpaper/{urllib.parse.quote(x, safe=':./')}?{urllib.parse.urlencode({'fields': fields, 'limit': str(max(3, limit // len(pos.split(','))))})}" for x in pos.split(",")]
-        if neg: print("注意: 路径式 forpaper 端点不支持负样本，--neg 已忽略", file=sys.stderr)
-        papers, failures = [], []
-        for u in urls:
-            try:
-                papers.extend(get(u, hdr).get("recommendedPapers", []))
-            except urllib.error.HTTPError as e:
-                if e.code in (401, 403, 429):
-                    print(f"ERROR: S2 拒绝({e.code})，战报记「跳过」", file=sys.stderr); sys.exit(2)
-                failures.append(f"{e.code}: {u}")
-        if not papers:
-            if failures:
-                raise UpstreamError("S2 所有种子请求失败：" + "; ".join(failures))
-            print("WARN: S2 未返回候选，战报记「跳过」", file=sys.stderr); sys.exit(2)
-        if failures:
-            print(f"WARN: S2 有 {len(failures)} 粒种子失败，已使用其余结果", file=sys.stderr)
-        seen_t = set()
-        for p in papers:
-            ext = p.get("externalIds") or {}
-            rid = (ext.get("ArXiv") and f"arXiv:{ext['ArXiv']}") or (ext.get("DOI") and f"doi:{ext['DOI']}") or p.get("paperId") or ""
-            if rid in seen_t: continue
-            seen_t.add(rid)
-            r = {"id": rid, "doi": ext.get("DOI") or "", "title": p.get("title") or "",
-                 "year": p.get("year"), "venue": p.get("venue"),
-                 "authors": [a.get("name") for a in (p.get("authors") or [])],
-                 "abstract": p.get("abstract") or "", "abstract_language": None,  # S2 不提供语言字段
-                 "pdf": None, "channel": "s2", "cites_seed": None}
-            display(brief(r, "--noabstract" not in rest)); display("---"); out.append(r)
-    elif cmd == "refs":
-        from collections import Counter
-        cnt = Counter()
-        for x in need_words("至少一个种子 ID"):
-            w = get(f"{BASE}/works/{norm_id(x)}")
-            for rid in (w.get("referenced_works") or []):
-                cnt[rid.split("/")[-1]] += 1
-        top = [i for i, _ in cnt.most_common(100)]
-        if not top:
-            print("# 种子没有可解析的参考文献")
-            return
-        d = get(f"{BASE}/works?{urllib.parse.urlencode({'filter': 'ids.openalex:' + '|'.join(top), 'per-page': 100})}")
-        ranked = sorted(d["results"], key=lambda w: (-cnt[w["id"].split("/")[-1]], -(w.get("cited_by_count") or 0)))
-        nco = sum(1 for v in cnt.values() if v >= 2)
-        print(f"# 参考文献并集 {len(cnt)} 篇，共引(>=2) {nco} 篇，解析 {len(ranked)} 篇")
-        for w in ranked:
-            r = record(w, "refs")
-            r["ref_count"] = cnt[r["id"]]
-            display(brief(r) + f"\n被种子共引: {r['ref_count']} 次"); display("---"); out.append(r)
-        returned_count = len(out)
-        LIMIT_NOTES.append({"reference_union": len(cnt), "resolved": len(out), "resolution_limit": 100, "pool_rule": "co-cited or top 20"})
-        if save_path:  # 池卫生：共引>=2 全留，否则只留排序前 20
-            keep = [r for r in out if r.get("ref_count", 0) >= 2]
-            save(keep if keep else out[:20], save_path)
-            out = []
-    elif cmd == "canon":
-        from collections import Counter
-        since_d = since or (datetime.date.today() - datetime.timedelta(days=548)).isoformat()
-        seeds = {norm_id(x) for x in need_words("至少一个种子 ID")}
-        cnt, citers = Counter(), 0
-        citer_ids = set()
-        for sd in seeds:
-            filt = f"cites:{sd},from_publication_date:{since_d}"
-            if to: filt += f",to_publication_date:{to}"
-            d = get(f"{BASE}/works?{urllib.parse.urlencode({'filter': filt, 'per-page': 100, 'sort': 'cited_by_count:desc'})}")
+    try:
+        if cmd == "verify":
+            positional = need_words("候选池路径与至少一个候选 ID")
+            if len(positional) < 2:
+                raise UsageError("用法: verify candidates.json ID [ID...]")
+            out = verify_metadata(positional[0], positional[1:])
+        elif cmd == "work":
+            raw_ids = list(words())
+            if opt("--from-file"):
+                raw_ids.extend(read_id_file(opt("--from-file")))
+            if not raw_ids:
+                raise UsageError("work 需要 DOI、OpenAlex ID 或 --from-file")
+            works = _fetch_works_ordered(raw_ids)
+            for idx, w in enumerate(works):
+                rec = record(w, "work")
+                display(brief(rec))
+                if len(works) > 1 and idx < len(works) - 1:
+                    display("---")
+                out.append(rec)
+        elif cmd == "search":
+            terms = need_words("检索词")
+            filters = []
+            if since: filters.append(f"from_publication_date:{since}")
+            elif opt("--min-year"): filters.append(f"from_publication_date:{opt('--min-year')}-01-01")
+            if to: filters.append(f"to_publication_date:{to}")
+            params = {"search": " ".join(terms)}
+            if filters: params["filter"] = ",".join(filters)
+            d = list_works(params, limit)
+            print(f"# 命中 {d['meta']['count']}，显示 {len(d['results'])}")
+            channel_label = f"search:{' '.join(terms)}"
             for w in d["results"]:
-                if w["id"] in citer_ids: continue
-                citer_ids.add(w["id"])
-                citers += 1
+                r = record(w, channel_label)
+                display(brief(r, "--noabstract" not in rest)); display("---"); out.append(r)
+        elif cmd == "cites":
+            seed = norm_id(first_arg("种子 OpenAlex ID"))
+            filt = f"cites:{seed}"
+            if since: filt += f",from_publication_date:{since}"
+            if to: filt += f",to_publication_date:{to}"
+            d = list_works({"filter": filt, "sort": "publication_date:desc"}, limit)
+            print(f"# 命中 {d['meta']['count']}，显示 {len(d['results'])}")
+            for w in d["results"]:
+                r = record(w, f"cites:{seed}")
+                r["cites_seed"] = seed
+                display(brief(r, "--noabstract" not in rest) + f"\ncites_seed: {seed}"); display("---"); out.append(r)
+        elif cmd == "author":
+            w = need_words("作者姓名或 OpenAlex 作者 ID")
+            nid = norm_id(w[0]) if len(w) == 1 else ""
+            if nid.startswith("A") and nid[1:].isdigit():
+                a = get(f"{BASE}/authors/{nid}")
+                insts = a.get("last_known_institutions") or []
+                print(f"{a['id'].split('/')[-1]} | {a['display_name']} | works:{a.get('works_count')} | cites:{a.get('cited_by_count')} | h:{(a.get('summary_stats') or {}).get('h_index')}")
+                print("现机构:", "; ".join(i.get("display_name", "-") for i in insts) or "-")
+                affs = {}
+                for af in a.get("affiliations") or []:
+                    nm = af["institution"]["display_name"]; ys = af.get("years") or []
+                    if nm not in affs or (ys and min(ys) < affs[nm][0]):
+                        affs[nm] = (min(ys), max(ys)) if ys else None
+                for k, v in sorted(affs.items()):
+                    print(f"  履历: {k} ({v[0]}–{v[1]})" if v else f"  履历: {k}")
+                top = get(f"{BASE}/works?{urllib.parse.urlencode({'filter': f'author.id:{nid}', 'sort': 'cited_by_count:desc', 'per-page': 3, 'select': 'id,display_name,publication_date,cited_by_count'})}")
+                for w2 in top.get("results", []):
+                    print(f"  代表作: {w2['publication_date']} | {w2['display_name'][:70]} | cites {w2['cited_by_count']}")
+            else:
+                d = get(f"{BASE}/authors?{urllib.parse.urlencode({'search': ' '.join(w)})}")
+                for a in d["results"][:5]:
+                    insts = a.get("last_known_institutions") or []
+                    print(f"{a['id'].split('/')[-1]} | {a['display_name']} | works:{a.get('works_count')} | {insts[0].get('display_name','-') if insts else '-'}")
+        elif cmd == "authorworks":
+            filt = f"author.id:{norm_id(first_arg('OpenAlex 作者 ID'))}"
+            if since: filt += f",from_publication_date:{since}"
+            d = list_works({"filter": filt, "sort": "publication_date:desc"}, limit)
+            print(f"# 命中 {d['meta']['count']}，显示 {len(d['results'])}")
+            for w in d["results"]:
+                r = record(w, f"authorworks:{rest[0]}")
+                display(brief(r, "--noabstract" not in rest)); display("---"); out.append(r)
+        elif cmd == "s2":
+            from config import setting
+            key = setting("SEMANTIC_SCHOLAR_API_KEY", aliases=("S2_API_KEY",))
+            if not key:
+                reason = "未配置 SEMANTIC_SCHOLAR_API_KEY / S2_API_KEY"
+                print("ERROR: S2 推荐端点需要 API key（环境变量 SEMANTIC_SCHOLAR_API_KEY 或 S2_API_KEY）；无 key 战报记「跳过」", file=sys.stderr)
+                _write_report(report_path, cmd, "skipped", returned=0, reason=reason)
+                sys.exit(2)
+            pos = opt("--pos", ""); neg = opt("--neg", "")
+            if not pos:
+                raise UsageError("s2 需要 --pos id[,id...]")
+            fields = "title,abstract,year,venue,externalIds,authors"
+            hdr = {"x-api-key": key}
+            urls = [f"{S2BASE}/recommendations/v1/papers/forpaper/{urllib.parse.quote(x, safe=':./')}?{urllib.parse.urlencode({'fields': fields, 'limit': str(max(3, limit // len(pos.split(','))))})}" for x in pos.split(",")]
+            if neg: print("注意: 路径式 forpaper 端点不支持负样本，--neg 已忽略", file=sys.stderr)
+            papers, failures = [], []
+            for u in urls:
+                try:
+                    papers.extend(get(u, hdr).get("recommendedPapers", []))
+                except urllib.error.HTTPError as e:
+                    if e.code in (401, 403, 429):
+                        print(f"ERROR: S2 拒绝({e.code})，战报记「跳过」", file=sys.stderr)
+                        _write_report(report_path, cmd, "skipped", returned=0, reason=f"S2 拒绝 HTTP {e.code}")
+                        sys.exit(2)
+                    failures.append(f"{e.code}: {u}")
+            if not papers:
+                if failures:
+                    raise UpstreamError("S2 所有种子请求失败：" + "; ".join(failures))
+                print("WARN: S2 未返回候选，战报记「跳过」", file=sys.stderr)
+                _write_report(report_path, cmd, "skipped", returned=0, reason="S2 未返回候选")
+                sys.exit(2)
+            if failures:
+                print(f"WARN: S2 有 {len(failures)} 粒种子失败，已使用其余结果", file=sys.stderr)
+            seen_t = set()
+            for p in papers:
+                ext = p.get("externalIds") or {}
+                rid = (ext.get("ArXiv") and f"arXiv:{ext['ArXiv']}") or (ext.get("DOI") and f"doi:{ext['DOI']}") or p.get("paperId") or ""
+                if rid in seen_t: continue
+                seen_t.add(rid)
+                r = {"id": rid, "doi": ext.get("DOI") or "", "title": p.get("title") or "",
+                     "year": p.get("year"), "venue": p.get("venue"),
+                     "authors": [a.get("name") for a in (p.get("authors") or [])],
+                     "abstract": p.get("abstract") or "", "abstract_language": None,  # S2 不提供语言字段
+                     "pdf": None, "channel": "s2", "cites_seed": None}
+                display(brief(r, "--noabstract" not in rest)); display("---"); out.append(r)
+        elif cmd == "refs":
+            from collections import Counter
+            cnt = Counter()
+            for w in _fetch_works_ordered(need_words("至少一个种子 ID"), select="id,referenced_works"):
                 for rid in (w.get("referenced_works") or []):
-                    r = rid.split("/")[-1]
-                    if r not in seeds: cnt[r] += 1
-        top = [i for i, _ in cnt.most_common(100)]
-        d2 = get(f"{BASE}/works?{urllib.parse.urlencode({'filter': 'ids.openalex:' + '|'.join(top), 'per-page': 100})}") if top else {"results": []}
-        cutoff = to or datetime.date.today().isoformat()
-        valid = [w for w in d2["results"] if not w.get("publication_date") or w["publication_date"] <= cutoff]
-        future = len(d2["results"]) - len(valid)
-        ranked = sorted(valid, key=lambda w: (-cnt[w["id"].split("/")[-1]], -(w.get("cited_by_count") or 0)))
-        LIMIT_NOTES.append({"sampling": "最多每种子 100 篇施引文献", "citers": citers, "resolved": len(ranked), "returned": min(len(ranked), limit)})
-        print(f"# 施引反推：{citers} 篇施引文献，refs 并集 {len(cnt)}，解析 {len(ranked)}（窗口自 {since_d}，剔除晚于 {cutoff} 的元数据 {future} 条）")
-        for w in ranked[:limit]:
-            r = record(w, "canon")
-            r["ref_count"] = cnt[r["id"]]
-            display(brief(r, "--noabstract" not in rest) + f"\n被施引池共引: {r['ref_count']} 次"); display("---"); out.append(r)
-    elif cmd == "bibtex":
-        yv = opt("--year")
-        if yv and len(need_words("ID")) != 1:
-            raise UsageError("--year 仅可覆盖单篇条目")
-        used_keys, requested = set(), set()
-        for x in need_words("至少一个 DOI 或 OpenAlex ID"):
-            identifier = norm_id(x)
-            if identifier in requested:
-                continue
-            requested.add(identifier)
-            print(bibtex(get(f"{BASE}/works/{identifier}"), yv, used_keys))
-    elif cmd == "pool":
-        if len(rest) < 2 or rest[0] != "archive":
-            raise UsageError("用法: pool archive <candidates.json> [--max N]")
-        maximum = int_opt("--max", "300")
-        if maximum < 1:
-            raise UsageError("--max 必须为正整数")
-        archive_pool(rest[1], maximum)
-    elif cmd == "seen":
-        need = {"init": 2, "list": 2, "add": 4, "feedback": 4}
-        if not rest or rest[0] not in need or len(rest) < need[rest[0]]:
-            raise UsageError("用法: seen init F / seen add F <id> <title> / seen feedback F <id> up|down / seen list F")
-        sub = rest[0]; path = rest[1]
-        if sub == "init":
-            with locked(path):
-                if os.path.exists(path) and "--force" not in rest:
-                    raise StateError(f"{path} 已存在；如确认重置请加 --force")
-                write_json([], path); print("seen.json 已初始化")
-        elif sub == "add":
-            supplied_doi = opt("--doi")
-            normalized_doi = doi_key(supplied_doi)
-            title_end = rest.index("--doi") if "--doi" in rest else len(rest)
-            with locked(path):
-                data = load_list(path, "seen.json")
-                if any(e.get("id") == rest[2] or (normalized_doi and doi_key(e.get("doi")) == normalized_doi) for e in data):
-                    print(f"seen 已有 {rest[2]}，未重复登记")
-                    return
-                entry = {"id": rest[2], "title": " ".join(rest[3:title_end]), "date": datetime.date.today().isoformat(), "feedback": []}
-                if normalized_doi:
-                    entry["doi"] = normalized_doi
-                data.append(entry)
-                write_json(data, path); print(f"seen +1 → {len(data)}")
-        elif sub == "feedback":
-            if rest[3] not in {"up", "down"}:
-                raise UsageError("feedback 只能是 up 或 down")
-            with locked(path):
-                data = load_list(path, "seen.json"); hit = False
-                for e in data:
-                    if e.get("id") == rest[2]:
-                        prior = e.get("feedback")
-                        if not isinstance(prior, list):
-                            prior = [] if prior is None else [{"value": prior, "date": e.get("date"), "legacy": True}]
-                        prior.append({"value": rest[3], "date": datetime.date.today().isoformat()})
-                        e["feedback"] = prior
-                        hit = True
-                if not hit:
-                    raise StateError(f"{rest[2]} 不在 seen.json")
-                write_json(data, path); print(f"{rest[2]} → {rest[3]}（已追加反馈）")
-        elif sub == "list":
-            for e in load_list(path, "seen.json"):
-                feedback = e.get("feedback")
-                if isinstance(feedback, list):
-                    feedback = feedback[-1].get("value") if feedback else "-"
-                print(f"{feedback or '-'}\t{e.get('id', '-')}\t{e.get('title', '')[:60]}")
-    else:
-        raise UsageError(f"未知子命令 {cmd!r}；运行 fetch.py 不带参数查看用法")
+                    cnt[rid.split("/")[-1]] += 1
+            top = [i for i, _ in cnt.most_common(100)]
+            if not top:
+                print("# 种子没有可解析的参考文献")
+                _write_report(report_path, cmd, "complete", returned=0)
+                return
+            d = get(f"{BASE}/works?{urllib.parse.urlencode({'filter': 'ids.openalex:' + '|'.join(top), 'per-page': 100})}")
+            ranked = sorted(d["results"], key=lambda w: (-cnt[w["id"].split("/")[-1]], -(w.get("cited_by_count") or 0)))
+            nco = sum(1 for v in cnt.values() if v >= 2)
+            print(f"# 参考文献并集 {len(cnt)} 篇，共引(>=2) {nco} 篇，解析 {len(ranked)} 篇")
+            for w in ranked:
+                r = record(w, "refs")
+                r["ref_count"] = cnt[r["id"]]
+                display(brief(r) + f"\n被种子共引: {r['ref_count']} 次"); display("---"); out.append(r)
+            returned_count = len(out)
+            LIMIT_NOTES.append({"reference_union": len(cnt), "resolved": len(out), "resolution_limit": 100, "pool_rule": "co-cited or top 20"})
+            if save_path:  # 池卫生：共引>=2 全留，否则只留排序前 20
+                keep = [r for r in out if r.get("ref_count", 0) >= 2]
+                save(keep if keep else out[:20], save_path)
+                out = []
+        elif cmd == "canon":
+            from collections import Counter
+            since_d = since or (datetime.date.today() - datetime.timedelta(days=548)).isoformat()
+            seeds = {norm_id(x) for x in need_words("至少一个种子 ID")}
+            cnt, citers = Counter(), 0
+            citer_ids = set()
+            for sd in seeds:
+                filt = f"cites:{sd},from_publication_date:{since_d}"
+                if to: filt += f",to_publication_date:{to}"
+                d = get(f"{BASE}/works?{urllib.parse.urlencode({'filter': filt, 'per-page': 100, 'sort': 'cited_by_count:desc', 'select': 'id,referenced_works'})}")
+                for w in d["results"]:
+                    if w["id"] in citer_ids: continue
+                    citer_ids.add(w["id"])
+                    citers += 1
+                    for rid in (w.get("referenced_works") or []):
+                        r = rid.split("/")[-1]
+                        if r not in seeds: cnt[r] += 1
+            top = [i for i, _ in cnt.most_common(100)]
+            d2 = get(f"{BASE}/works?{urllib.parse.urlencode({'filter': 'ids.openalex:' + '|'.join(top), 'per-page': 100})}") if top else {"results": []}
+            cutoff = to or datetime.date.today().isoformat()
+            valid = [w for w in d2["results"] if not w.get("publication_date") or w["publication_date"] <= cutoff]
+            future = len(d2["results"]) - len(valid)
+            ranked = sorted(valid, key=lambda w: (-cnt[w["id"].split("/")[-1]], -(w.get("cited_by_count") or 0)))
+            LIMIT_NOTES.append({"sampling": "最多每种子 100 篇施引文献", "citers": citers, "resolved": len(ranked), "returned": min(len(ranked), limit)})
+            print(f"# 施引反推：{citers} 篇施引文献，refs 并集 {len(cnt)}，解析 {len(ranked)}（窗口自 {since_d}，剔除晚于 {cutoff} 的元数据 {future} 条）")
+            for w in ranked[:limit]:
+                r = record(w, "canon")
+                r["ref_count"] = cnt[r["id"]]
+                display(brief(r, "--noabstract" not in rest) + f"\n被施引池共引: {r['ref_count']} 次"); display("---"); out.append(r)
+        elif cmd == "bibtex":
+            yv = opt("--year")
+            if yv and len(need_words("ID")) != 1:
+                raise UsageError("--year 仅可覆盖单篇条目")
+            used_keys, requested = set(), set()
+            for x in need_words("至少一个 DOI 或 OpenAlex ID"):
+                identifier = norm_id(x)
+                if identifier in requested:
+                    continue
+                requested.add(identifier)
+                print(bibtex(get(f"{BASE}/works/{identifier}"), yv, used_keys))
+        elif cmd == "pool":
+            if len(rest) < 2 or rest[0] != "archive":
+                raise UsageError("用法: pool archive <candidates.json> [--max N]")
+            maximum = int_opt("--max", "300")
+            if maximum < 1:
+                raise UsageError("--max 必须为正整数")
+            archive_pool(rest[1], maximum)
+        elif cmd == "seen":
+            need = {"init": 2, "list": 2, "add": 4, "feedback": 4}
+            if not rest or rest[0] not in need or len(rest) < need[rest[0]]:
+                raise UsageError("用法: seen init F / seen add F <id> <title> / seen feedback F <id> up|down / seen list F")
+            sub = rest[0]; path = rest[1]
+            if sub == "init":
+                with locked(path):
+                    if os.path.exists(path) and "--force" not in rest:
+                        raise StateError(f"{path} 已存在；如确认重置请加 --force")
+                    write_json([], path); print("seen.json 已初始化")
+            elif sub == "add":
+                supplied_doi = opt("--doi")
+                normalized_doi = doi_key(supplied_doi)
+                title_end = rest.index("--doi") if "--doi" in rest else len(rest)
+                with locked(path):
+                    data = load_list(path, "seen.json")
+                    if any(e.get("id") == rest[2] or (normalized_doi and doi_key(e.get("doi")) == normalized_doi) for e in data):
+                        print(f"seen 已有 {rest[2]}，未重复登记")
+                        return
+                    entry = {"id": rest[2], "title": " ".join(rest[3:title_end]), "date": datetime.date.today().isoformat(), "feedback": []}
+                    if normalized_doi:
+                        entry["doi"] = normalized_doi
+                    data.append(entry)
+                    write_json(data, path); print(f"seen +1 → {len(data)}")
+            elif sub == "feedback":
+                if rest[3] not in {"up", "down"}:
+                    raise UsageError("feedback 只能是 up 或 down")
+                with locked(path):
+                    data = load_list(path, "seen.json"); hit = False
+                    for e in data:
+                        if e.get("id") == rest[2]:
+                            prior = e.get("feedback")
+                            if not isinstance(prior, list):
+                                prior = [] if prior is None else [{"value": prior, "date": e.get("date"), "legacy": True}]
+                            prior.append({"value": rest[3], "date": datetime.date.today().isoformat()})
+                            e["feedback"] = prior
+                            hit = True
+                    if not hit:
+                        raise StateError(f"{rest[2]} 不在 seen.json")
+                    write_json(data, path); print(f"{rest[2]} → {rest[3]}（已追加反馈）")
+            elif sub == "list":
+                for e in load_list(path, "seen.json"):
+                    feedback = e.get("feedback")
+                    if isinstance(feedback, list):
+                        feedback = feedback[-1].get("value") if feedback else "-"
+                    print(f"{feedback or '-'}\t{e.get('id', '-')}\t{e.get('title', '')[:60]}")
+        else:
+            raise UsageError(f"未知子命令 {cmd!r}；运行 fetch.py 不带参数查看用法")
+    except (urllib.error.HTTPError, UpstreamError) + NETWORK_ERRORS as error:
+        _write_report(report_path, cmd, "failed", returned=0, error=_sanitize_error(error))
+        raise
 
     if save_path and out:
         save(out, save_path)
-    if opt("--report"):
-        write_json({"schema_version": "paper-radar-fetch-run-v1", "run_id": RUN_ID, "created_at": utc_now(), "channel": cmd, "status": "complete", "returned": len(out) if returned_count is None else returned_count, "requests": REQUEST_LOG, "limits": LIMIT_NOTES}, opt("--report"))
+    _write_report(report_path, cmd, "complete", returned=len(out) if returned_count is None else returned_count)
 
 def run_cli():
     """执行 main() 并把异常映射为文档约定的退出码。"""

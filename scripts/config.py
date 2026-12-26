@@ -42,6 +42,10 @@ def resolve_env_file(env_file=None, environ=None):
                 or Path(__file__).resolve().parents[1] / ".env")
 
 
-def setting(name, default=""):
+def setting(name, default="", aliases=()):
     file_values = read_dotenv(resolve_env_file())
-    return os.environ.get(name) or file_values.get(name) or default
+    for key in (name, *aliases):
+        value = os.environ.get(key) or file_values.get(key)
+        if value:
+            return value
+    return default

@@ -1,10 +1,12 @@
-"""Bind Jev decisions to a frozen candidate pool and the final reading list."""
+"""Bind Jev decisions to candidate evidence and the final reading list."""
 import hashlib
 import json
 
+import fetch
 import jev_rank
 
-SCHEMA = "bear-sift-screening-v1"
+LEGACY_SCHEMA = "bear-sift-screening-v1"
+SCHEMA = "bear-sift-screening-v2"
 
 
 def fingerprint(value):
@@ -16,21 +18,30 @@ def make_packet(pool, profile, cards, *, run=None, reason=None):
         raise ValueError("基础模式须记录原因")
     if run is not None and (run.get("status") != "complete" or run.get("configuration", {}).get("mode") != "review"):
         raise ValueError("主流程需要已完成的 Jev review 运行")
+    evaluated_ids = [r["candidate_id"] for r in (run or {}).get("records", []) if isinstance(r, dict) and "candidate_id" in r]
     return {"schema_version": SCHEMA, "mode": "jev" if run is not None else "basic",
-            "pool_hash": fingerprint(pool), "profile_hash": fingerprint(profile),
-            "baseline": cards, "reason": reason, "jev_run": run}
+            "pool_snapshot_hash": fingerprint(pool), "profile_hash": fingerprint(profile),
+            "evaluated_ids": evaluated_ids, "baseline": cards, "reason": reason, "jev_run": run}
 
 
 def records(packet):
     return {r["candidate_id"]: r for r in (packet.get("jev_run") or {}).get("records", [])}
 
 
-def validate_packet(packet, pool, profile):
-    if not isinstance(packet, dict) or packet.get("schema_version") != SCHEMA:
+def _expected_sentences(abstract):
+    return [{"id": f"s{i + 1}", "text": s} for i, s in enumerate(jev_rank.split_sentences(str(abstract or "")))]
+
+
+def validate_packet(packet, pool, profile, *, selected_ids=None):
+    schema = packet.get("schema_version") if isinstance(packet, dict) else None
+    if schema not in {LEGACY_SCHEMA, SCHEMA}:
         return ["须提供本期 screening.json，使用 sift.py screen 生成"]
     errors = []
-    if packet.get("pool_hash") != fingerprint(pool) or packet.get("profile_hash") != fingerprint(profile):
-        return ["筛选记录与当前候选池或画像不一致，请重新 screen；相同 Jev 输入可命中缓存"]
+    if schema == LEGACY_SCHEMA:
+        if packet.get("pool_hash") != fingerprint(pool) or packet.get("profile_hash") != fingerprint(profile):
+            return ["筛选记录与当前候选池或画像不一致，请重新 screen；相同 Jev 输入可命中缓存"]
+    elif packet.get("profile_hash") != fingerprint(profile):
+        return ["筛选记录与当前画像不一致，请重新 screen；相同 Jev 输入可命中缓存"]
     if packet.get("mode") == "basic":
         if not isinstance(packet.get("reason"), str) or not packet["reason"].strip():
             errors.append("基础模式缺少原因")
@@ -50,20 +61,29 @@ def validate_packet(packet, pool, profile):
     if not isinstance(items, list):
         return errors + ["Jev records 须为数组"]
     by_id = {p["id"]: p for p in pool}
+    selected = set(selected_ids) if selected_ids is not None else None
     used = set()
     model = run.get("configuration", {}).get("model_requested")
     for record in items:
         item_id = record.get("candidate_id") if isinstance(record, dict) else None
-        if item_id not in by_id or item_id in used:
+        if not isinstance(item_id, str) or not item_id or item_id in used:
             errors.append("Jev 记录包含未知或重复候选")
             continue
         used.add(item_id)
+        check_pool = schema == LEGACY_SCHEMA or selected is None or item_id in selected
+        if check_pool and item_id not in by_id:
+            errors.append("Jev 记录包含未知或重复候选")
+            continue
+        source_item = by_id[item_id] if check_pool else record.get("candidate_card")
         try:
-            card = jev_rank.public_candidate_card(by_id[item_id])
+            card = jev_rank.public_candidate_card(source_item)
             questions = jev_rank.questions_for(profile, card)
             state = {"data_scope": jev_rank.ALLOWED_SCOPE, "profile": jev_rank.remote_profile_context(profile), "candidate": jev_rank.remote_card(card)}
             expected = jev_rank.json_fingerprint({"state": state, "questions": questions, "model": model})
-            if record.get("input_fingerprint") != expected or jev_rank.remote_card(record.get("candidate_card", {})) != jev_rank.remote_card(card):
+            stored_card = record.get("candidate_card", {})
+            if (record.get("input_fingerprint") != expected
+                    or jev_rank.remote_card(stored_card) != jev_rank.remote_card(card)
+                    or stored_card.get("abstract_sentences") != _expected_sentences(card["abstract"])):
                 errors.append(f"{item_id}: Jev 输入已过期")
             answers = record.get("answers")
             if not isinstance(answers, dict):
@@ -80,10 +100,10 @@ def validate_packet(packet, pool, profile):
     return errors
 
 
-def pick_issues(pick, packet):
+def pick_issues(pick, packet, *, record_map=None):
     if packet["mode"] == "basic":
         return []
-    record = records(packet).get(pick.get("id"))
+    record = (record_map if record_map is not None else records(packet)).get(pick.get("id"))
     if record is None:
         return ["本篇未经 Jev 评估"]
     if record.get("problems"):
@@ -98,32 +118,67 @@ def pick_issues(pick, packet):
 
 
 def validate_picks(selection, packet, pool, profile):
-    errors = validate_packet(packet, pool, profile)
+    picks = selection.get("picks", []) if isinstance(selection, dict) else []
+    selected_ids = {p["id"] for p in picks if isinstance(p, dict) and isinstance(p.get("id"), str)}
+    errors = validate_packet(packet, pool, profile, selected_ids=selected_ids)
     if errors:
         return errors
-    for pick in selection.get("picks", []):
+    record_map = records(packet)
+    by_id = {p["id"]: p for p in pool}
+    for pick in picks:
         if not isinstance(pick, dict):
             continue
-        issues = pick_issues(pick, packet)
+        pid = pick.get("id")
+        record = record_map.get(pid)
+        if record is not None and pid in by_id:
+            if (record.get("candidate_card") or {}).get("abstract_sentences") != _expected_sentences(by_id[pid].get("abstract")):
+                errors.append(f"{pid}: 摘要切句与当前候选不一致")
+        issues = pick_issues(pick, packet, record_map=record_map)
         if issues and not (isinstance(pick.get("screening_note"), str) and pick["screening_note"].strip()):
-            errors.append(f"{pick.get('id')}: {'；'.join(issues)}；须填写 screening_note 说明采用依据")
+            errors.append(f"{pid}: {'；'.join(issues)}；须填写 screening_note 说明采用依据")
     return errors
 
 
-def summary(packet):
+def unassessed_count(packet, pool, *, seeds=None, seen=None):
+    if pool is None or packet.get("mode") != "jev":
+        return 0
+    run = packet.get("jev_run") or {}
+    known = ({r.get("candidate_id") for r in run.get("records", []) if isinstance(r, dict)}
+             | {s.get("candidate_id") for s in run.get("skipped", []) if isinstance(s, dict)}
+             | set(run.get("deferred", [])))
+    excluded = set(seeds or ())
+    if not excluded:
+        excluded = set().union(*(fetch.identity_keys(x) for x in (run.get("profile") or {}).get("seed_ids", [])))
+    if seen:
+        excluded = excluded | set().union(*(fetch.identity_keys(x) for x in seen))
+    count = 0
+    for item in pool:
+        if not isinstance(item, dict) or item.get("id") in known or (fetch.identity_keys(item) & excluded):
+            continue
+        if item.get("is_retracted") or item.get("metadata_conflict") or jev_rank.eligibility(item):
+            continue
+        count += 1
+    return count
+
+
+def summary(packet, pool=None, *, seeds=None, seen=None):
     if packet["mode"] == "basic":
         return "基础模式，未调用 Jev。原因：" + packet["reason"]
     run = packet["jev_run"]
     good = sum(not r["problems"] for r in run["records"])
-    return (f"Jev {run['configuration']['model_requested']}：有效评估 {good} 篇，"
+    text = (f"Jev {run['configuration']['model_requested']}：有效评估 {good} 篇，"
             f"异常响应 {len(run['records']) - good} 篇，跳过 {len(run.get('skipped', []))} 篇，"
             f"超出调用上限暂缓 {len(run.get('deferred', []))} 篇。宿主 Agent 复核并决定最终采用。")
+    extra = unassessed_count(packet, pool, seeds=seeds, seen=seen)
+    if extra:
+        text += f" 筛选后候选池新增 {extra} 篇未评估候选。"
+    return text
 
 
-def pick_evidence(pick, packet):
+def pick_evidence(pick, packet, *, record_map=None, pool_by_id=None):
     if packet["mode"] == "basic":
         return []
-    record = records(packet).get(pick["id"])
+    record = (record_map if record_map is not None else records(packet)).get(pick["id"])
     result = []
     if record is None or record.get("problems"):
         result.append("Jev 状态：本篇无有效筛选结果。")
@@ -131,7 +186,8 @@ def pick_evidence(pick, packet):
         answers = record["answers"]
         result.append(f"Jev 判断：{answers['layer']['choice']}；研究轴 {answers['match_axis']['choice']}；匹配分 {answers['fit']['score']}/3。")
         sentence_id = answers["support_sentence"]["choice"]
-        sentences = {s["id"]: s["text"] for s in record["candidate_card"]["abstract_sentences"]}
+        source_abs = (pool_by_id[pick["id"]].get("abstract") if pool_by_id and pick["id"] in pool_by_id else record["candidate_card"].get("abstract"))
+        sentences = {s["id"]: s["text"] for s in _expected_sentences(source_abs)}
         if sentence_id in sentences:
             result.append("摘要依据（作者原文）：" + sentences[sentence_id])
         if record["decision"]["flags"]:
@@ -141,14 +197,16 @@ def pick_evidence(pick, packet):
     return result
 
 
-def review_markdown(packet):
-    text = ["# Bear Paper Pick 筛选审阅", "", summary(packet), "",
+def review_markdown(packet, pool=None, *, seeds=None, seen=None):
+    text = ["# Bear Paper Pick 筛选审阅", "", summary(packet, pool=pool, seeds=seeds, seen=seen), "",
             "按下面的顺序审阅。最终选择仅填写候选 ID、层、理由和必要的复核说明；Jev 分数不代表论文质量。", ""]
     if packet["mode"] == "jev":
+        record_map = records(packet)
+        pool_by_id = {p["id"]: p for p in pool} if pool is not None else None
         for record in packet["jev_run"]["records"]:
             card = record["candidate_card"]
             text.extend([f"## {card['id']}: {card['title']}", ""])
-            text.extend(pick_evidence({"id": card["id"]}, packet))
+            text.extend(pick_evidence({"id": card["id"]}, packet, record_map=record_map, pool_by_id=pool_by_id))
             text.append("")
         for label in ("skipped", "deferred"):
             text.extend([f"## {label}", "", json.dumps(packet["jev_run"].get(label, []), ensure_ascii=False), ""])

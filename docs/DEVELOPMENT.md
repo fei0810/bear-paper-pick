@@ -38,9 +38,9 @@ Jev 是核心卖点，主流程使用 review；shadow 保留为比较工具。�
 
 ## 已实现的主流程
 
-`fetch.py` 取数和验证元数据；`profile_snapshot.py` 维护结构化研究画像；`sift.py screen` 将固定规则预排的候选交给 Jev，默认最多 40 篇，单次上限 200 篇。筛选结果生成 `screening.json` 和 `review.md`。每个研究线目录复用缓存，预算之外的候选明确列为 deferred。
+`fetch.py` 取数和验证元数据，支持多 ID 与 `--from-file` 批量核对公开书目、OpenAlex `per-page=200`、首跳 `select=id,referenced_works` 以及 `S2_API_KEY` 别名回退，并在上游失败或跳过时写出 `status="failed"` / `"skipped"` 战报。`profile_snapshot.py` 维护结构化研究画像并支持 `--recent-since` 与 `--max-per-seed`。`sift.py screen` 在运行前自动写出 `send-plan-*.json`，将固定规则预排的候选交给 Jev（流式追加 `rank-run-*.jsonl`，收尾单次原子写出 `rank-run-*.json`），默认最多 40 篇，单次上限 200 篇。筛选结果生成 `screening.json`（`bear-sift-screening-v2`）和 `review.md`。每个研究线目录复用缓存，预算之外的候选明确列为 deferred。
 
-`screening.py` 校验本期画像、候选、远程输入指纹、typed answers 与排序记录，要求选题中的分歧说明。`sift.py validate/render/register` 使用同一筛选记录；digest 显示 Jev 判断和摘要句，回执绑定 `screening.json`。这是一致性和可追溯性检查，不是 API 来源的密码学证明或科学结论验证。
+`screening.py` 校验本期画像、候选远程输入指纹、typed answers、引句一致性与排序记录，要求选题中的分歧说明；新格式按入选条目校验，避免 `verify` 写入核验元数据或池内新增未评估候选触发整池重筛，同时保留旧 `bear-sift-screening-v1` 校验路径。`sift.py validate/render/deliver/register` 使用同一筛选记录；`deliver` 串联入选条目核验、校验与渲染，digest 显式标注上游失败通道与筛选后新增未评估候选，回执 `bear-sift-delivery-v2` 绑定入选书目快照并兼容旧 `bear-sift-delivery-v1` 与 `paper-radar-delivery-v1`。这是一致性和可追溯性检查，不是 API 来源的密码学证明或科学结论验证。
 
 网络失败保存已完成请求和失败记录，主工作流不自动降级。修复后在新的输出目录重跑，相同输入复用缓存；若用户选择基础模式，记录原因。
 

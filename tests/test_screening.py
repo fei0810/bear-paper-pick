@@ -202,6 +202,135 @@ class ScreeningTests(unittest.TestCase):
             self.assertEqual(len(fake.calls), 1)
             self.assertEqual(screening.validate_packet(packet, pool, profile), [])
 
+    def test_v2_verify_metadata_and_pool_growth_do_not_invalidate_delivery(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool, profile, selection = self.inputs(root)
+            fake = FakeClient()
+            packet_path = self.screen(root, client=fake)
+            self.assertEqual(len(list((root / "review/runs").glob("send-plan-*.json"))), 1)
+            packet = sift.read(packet_path)
+            self.assertEqual(packet["schema_version"], "bear-sift-screening-v2")
+            # Simulate post-screen fetch.py verify writing timestamp + same-year date + new unassessed paper
+            pool[0]["metadata_verification"] = {"source": "https://api.crossref.org/works/10.1%2FW1", "verified_at": "2026-12-25T00:00:00Z", "publication_date": "2026-02-03", "date_precision": "day"}
+            pool[0]["date_precision"] = "day"
+            pool[0]["publication_date"] = "2026-02-03"
+            pool.append(candidate("W2", publication_date="2026-03-01"))
+            fetch.write_json(pool, root / "candidates.json")
+            self.assertEqual(screening.validate_picks(selection, packet, pool, profile), [])
+            channels = {x: [{"status": "skipped", "reason": "Offline fixture"}] for x in sift.LAYERS}
+            receipt = sift.render(selection, pool, profile, set(), [], channels, root / "digest", packet)
+            self.assertEqual(receipt["schema_version"], "bear-sift-delivery-v2")
+            self.assertIn("新增 1 篇未评估候选", (root / "digest/digest.md").read_text(encoding="utf-8"))
+            self.assertEqual(sift.register(root / "digest/receipt.json", root / "candidates.json", root / "profile.json"), 1)
+
+    def test_v2_year_drift_blocks_picked_but_allows_unpicked_edit_or_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool, profile, selection = self.inputs(root, [candidate("W2", publication_date="2026-01-01")])
+            packet = sift.read(self.screen(root, client=FakeClient()))
+            # Mutate year on unpicked W2 -> picks still valid
+            unpicked_changed = copy.deepcopy(pool)
+            unpicked_changed[1]["year"] = 2025
+            self.assertEqual(screening.validate_picks(selection, packet, unpicked_changed, profile), [])
+            # Archive unpicked W2 out of pool -> picks still valid
+            archived_pool = [pool[0]]
+            self.assertEqual(screening.validate_picks(selection, packet, archived_pool, profile), [])
+            # Mutate year on picked W1 -> blocked
+            picked_changed = copy.deepcopy(pool)
+            picked_changed[0]["year"] = 2025
+            self.assertTrue(any("已过期" in e for e in screening.validate_picks(selection, packet, picked_changed, profile)))
+            # Same-year publication_date shifted before selection_policy.recent_since -> rejected by validate() with 0 new Jev calls
+            profile_windowed = copy.deepcopy(profile)
+            profile_windowed["selection_policy"] = {"recent_since": "2026-06-01"}
+            fetch.write_json(profile_windowed, root / "profile.json")
+            fake = FakeClient()
+            windowed_packet = sift.read(self.screen(root, name="r-win", client=fake))
+            pool_pre_window = copy.deepcopy(pool)
+            pool_pre_window[0]["publication_date"] = "2026-02-01"
+            self.assertEqual(screening.validate_picks(selection, windowed_packet, pool_pre_window, profile_windowed), [])
+            self.assertTrue(any("时间窗" in e for e in sift.validate(selection, pool_pre_window, profile_windowed, set(), [], windowed_packet)))
+            self.assertEqual(len(fake.calls), 0)
+
+    def test_v2_tampered_quote_answer_and_retraction_are_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool, profile, selection = self.inputs(root)
+            packet = sift.read(self.screen(root, client=FakeClient()))
+            tampered_quote = copy.deepcopy(packet)
+            tampered_quote["jev_run"]["records"][0]["candidate_card"]["abstract_sentences"][0]["text"] = "Fabricated quote."
+            self.assertTrue(screening.validate_picks(selection, tampered_quote, pool, profile))
+            tampered_model = copy.deepcopy(packet)
+            tampered_model["jev_run"]["records"][0]["response_model"] = "other-model"
+            self.assertTrue(screening.validate_picks(selection, tampered_model, pool, profile))
+            tampered_probs = copy.deepcopy(packet)
+            tampered_probs["jev_run"]["records"][0]["answers"]["layer"]["probabilities"]["core"] = 0.5
+            self.assertTrue(screening.validate_picks(selection, tampered_probs, pool, profile))
+            channels = {x: [{"status": "skipped", "reason": "Offline fixture"}] for x in sift.LAYERS}
+            sift.render(selection, pool, profile, set(), [], channels, root / "digest", packet)
+            # Post-render publication_date drift blocks registration
+            pool_date = copy.deepcopy(pool)
+            pool_date[0]["publication_date"] = "2026-01-05"
+            fetch.write_json(pool_date, root / "candidates.json")
+            with self.assertRaisesRegex(ValueError, "已选书目已变化"):
+                sift.register(root / "digest/receipt.json", root / "candidates.json", root / "profile.json")
+            # Post-render retraction blocks registration
+            pool[0]["is_retracted"] = True
+            fetch.write_json(pool, root / "candidates.json")
+            with self.assertRaisesRegex(ValueError, "元数据风险"):
+                sift.register(root / "digest/receipt.json", root / "candidates.json", root / "profile.json")
+
+    def test_legacy_v1_screening_and_delivery_remain_supported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool, profile, selection = self.inputs(root)
+            packet = sift.read(self.screen(root, client=FakeClient()))
+            legacy_packet = copy.deepcopy(packet)
+            legacy_packet["schema_version"] = "bear-sift-screening-v1"
+            legacy_packet["pool_hash"] = screening.fingerprint(pool)
+            del legacy_packet["pool_snapshot_hash"]
+            self.assertEqual(screening.validate_packet(legacy_packet, pool, profile), [])
+            mutated = copy.deepcopy(pool)
+            mutated[0]["date_precision"] = "day"
+            self.assertTrue(screening.validate_packet(legacy_packet, mutated, profile))
+            channels = {x: [{"status": "skipped", "reason": "Offline fixture"}] for x in sift.LAYERS}
+            receipt = sift.render(selection, pool, profile, set(), [], channels, root / "digest", legacy_packet)
+            receipt["schema_version"] = "bear-sift-delivery-v1"
+            receipt["pool_hash"] = sift.fingerprint(pool)
+            fetch.write_json(receipt, root / "digest/receipt.json")
+            self.assertEqual(sift.register(root / "digest/receipt.json", root / "candidates.json", root / "profile.json"), 1)
+
+    def test_failed_channel_report_renders_explicit_failure_never_zero_results(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool, profile, selection = self.inputs(root)
+            packet = screening.make_packet(pool, profile, [], reason="Offline test")
+            failed_report = root / "core_failed.json"
+            fetch.write_json({"schema_version": "paper-radar-fetch-run-v1", "run_id": "r1", "created_at": "2026-12-25T00:00:00Z", "channel": "cites", "status": "failed", "returned": 0, "error": "HTTP 429", "requests": [], "limits": []}, failed_report)
+            channels = sift.channel_summary([f"core={failed_report}"], ["adjacent=skip", "cross_domain=skip", "canonical=skip"])
+            sift.render(selection, pool, profile, set(), [], channels, root / "digest", packet)
+            digest = (root / "digest/digest.md").read_text(encoding="utf-8")
+            self.assertIn("失败（上游错误，非零结果）：HTTP 429", digest)
+            self.assertNotIn("取回 0 条", digest)
+
+    def test_deliver_verifies_unverified_picks_then_renders_without_rescreen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool, profile, selection = self.inputs(root)
+            packet_path = self.screen(root, client=FakeClient())
+            sel_path = root / "selection.json"
+            fetch.write_json(selection, sel_path)
+            # --skip-verify makes zero Crossref calls even on unverified pool
+            with patch.object(fetch, "get", side_effect=AssertionError("should not call network")):
+                sift.deliver(root / "candidates.json", root / "profile.json", sel_path, packet_path, root / "digest-skip", [], [f"{layer}=offline" for layer in sift.LAYERS], skip_verify=True)
+            crossref_resp = {"message": {"DOI": "10.1/W1", "title": ["Title W1"], "published-online": {"date-parts": [[2026, 2, 14]]}}}
+            with patch.object(fetch, "get", return_value=crossref_resp) as mocked_get, contextlib.redirect_stdout(io.StringIO()):
+                receipt = sift.deliver(root / "candidates.json", root / "profile.json", sel_path, packet_path, root / "digest", [], [f"{layer}=offline" for layer in sift.LAYERS])
+            self.assertEqual(mocked_get.call_count, 1)
+            self.assertEqual(receipt["schema_version"], "bear-sift-delivery-v2")
+            self.assertIn("2026-02-14（Crossref 完整日期）", (root / "digest/digest.md").read_text(encoding="utf-8"))
+            self.assertEqual(sift.register(root / "digest/receipt.json", root / "candidates.json", root / "profile.json"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

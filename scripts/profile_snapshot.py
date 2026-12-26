@@ -9,6 +9,7 @@ Usage:
 This file contains selection criteria, never API credentials or user source text.
 """
 import argparse
+import datetime as dt
 import json
 import re
 import sys
@@ -81,6 +82,19 @@ def validate_profile(profile):
             if axis["id"] in {"none", "no_negative_axis"}:
                 raise ValueError("画像轴 ID 使用了保留选项")
             seen.add(axis["id"])
+    policy = profile.get("selection_policy")
+    if policy is not None:
+        if not isinstance(policy, dict):
+            raise ValueError("selection_policy 必须为对象")
+        if policy.get("recent_since") is not None:
+            try:
+                dt.date.fromisoformat(str(policy["recent_since"]))
+            except ValueError:
+                raise ValueError("selection_policy.recent_since 须为 YYYY-MM-DD") from None
+        if policy.get("max_per_seed") is not None:
+            maximum = policy["max_per_seed"]
+            if not isinstance(maximum, int) or isinstance(maximum, bool) or maximum < 1:
+                raise ValueError("selection_policy.max_per_seed 须为正整数")
     return profile
 
 
@@ -106,6 +120,8 @@ def main(argv=None):
     create.add_argument("--negative-axis", action="append", default=[], help="负画像轴：ID=英文说明")
     create.add_argument("--logical-form", default="", help="可选的英文逻辑形说明")
     create.add_argument("--layer-target", action="append", default=[], help="可选配比：core=2-4")
+    create.add_argument("--recent-since", help="可选近邻/相邻时间窗起点：YYYY-MM-DD")
+    create.add_argument("--max-per-seed", type=int, help="可选同种子施引入选上限（正整数）")
     create.add_argument("--out", required=True)
     validate = sub.add_parser("validate", help="校验已有画像快照")
     validate.add_argument("profile")
@@ -126,6 +142,13 @@ def main(argv=None):
                 "layer_targets": layer_targets,
                 "language": "en",
             }
+            policy = {}
+            if args.recent_since:
+                policy["recent_since"] = args.recent_since.strip()
+            if args.max_per_seed is not None:
+                policy["max_per_seed"] = args.max_per_seed
+            if policy:
+                profile["selection_policy"] = policy
             validate_profile(profile)
             write_json(profile, args.out)
             print(f"画像快照已写入：{args.out}")

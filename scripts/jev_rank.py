@@ -551,37 +551,62 @@ def run_plan(profile, candidates, out_dir, model=DEFAULT_MODEL, limit=None, seen
     return plan, path
 
 
+def load_run_jsonl(path):
+    """Load streamed rank records; tolerate a truncated final line, reject mid-file corruption."""
+    raw_lines = [line for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
+    records = []
+    for index, line in enumerate(raw_lines):
+        is_last = index == len(raw_lines) - 1
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError as error:
+            if is_last:
+                break
+            raise ValueError(f"JSONL 第 {index + 1} 行损坏：{path}") from error
+        if not isinstance(item, dict) or not isinstance(item.get("candidate_id"), str):
+            if is_last:
+                break
+            raise ValueError(f"JSONL 第 {index + 1} 行结构无效：{path}")
+        records.append(item)
+    return records
+
+
 def run_rank(config, profile, candidates, out_dir, limit=None, client=None, seen=None):
     items, skipped, deferred = preflight(profile, candidates, out_dir, limit, seen)
     client = client or JevClient(config)
     records = []
     path = audit_path(out_dir, "rank-run")
+    jsonl_path = path.with_suffix(".jsonl")
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     run = _rank_run(config, profile, records, skipped, "running")
     run["deferred"] = deferred
-    write_json(run, path)
     current_id = None
     try:
-        for candidate in items:
-            current_id = candidate["id"]
-            card = public_candidate_card(candidate)
-            state = {"data_scope": config["scope"], "profile": remote_profile_context(profile), "candidate": remote_card(card)}
-            questions = questions_for(profile, card)
-            response, transport, fingerprint, problems = cached_or_evaluate(client, out_dir, state, questions)
-            decision = decision_from(response["answers"], problems, config.get("min_confidence"))
-            records.append({"candidate_id": card["id"], "input_fingerprint": fingerprint, "candidate_card": card,
-                            "answers": response["answers"], "problems": problems, "response_model": response["model"],
-                            "usage": response["usage"], "transport": transport, "decision": decision})
-            write_json(run, path)  # Completed requests survive interruption of the next request.
+        with jsonl_path.open("a", encoding="utf-8") as stream:
+            for candidate in items:
+                current_id = candidate["id"]
+                card = public_candidate_card(candidate)
+                state = {"data_scope": config["scope"], "profile": remote_profile_context(profile), "candidate": remote_card(card)}
+                questions = questions_for(profile, card)
+                response, transport, fingerprint, problems = cached_or_evaluate(client, out_dir, state, questions)
+                decision = decision_from(response["answers"], problems, config.get("min_confidence"))
+                entry = {"candidate_id": card["id"], "input_fingerprint": fingerprint, "candidate_card": card,
+                         "answers": response["answers"], "problems": problems, "response_model": response["model"],
+                         "usage": response["usage"], "transport": transport, "decision": decision}
+                records.append(entry)
+                stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                stream.flush()
     except BaseException as error:
         run.update(status="failed_partial", error=type(error).__name__, failed_candidate_id=current_id)
-        write_json(run, path)
         raise
-    if config["mode"] == "review":
-        records.sort(key=lambda item: (-item["decision"]["priority"], item["candidate_id"]))
-        for order, item in enumerate(records, 1):
-            item["review_order"] = order
-    run["status"] = "complete"
-    write_json(run, path)
+    else:
+        if config["mode"] == "review":
+            records.sort(key=lambda item: (-item["decision"]["priority"], item["candidate_id"]))
+            for order, item in enumerate(records, 1):
+                item["review_order"] = order
+        run["status"] = "complete"
+    finally:
+        write_json(run, path)
     return run, path
 
 
