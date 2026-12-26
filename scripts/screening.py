@@ -53,8 +53,15 @@ def validate_packet(packet, pool, profile, *, selected_ids=None):
     run = packet.get("jev_run")
     if not isinstance(run, dict) or run.get("status") != "complete":
         return ["Jev 运行未完整完成，请重试或显式选择基础模式"]
-    if run.get("schema_version") != jev_rank.RANK_RUN_SCHEMA or run.get("question_set_version") != jev_rank.QUESTION_SET_VERSION:
+    qver = run.get("question_set_version")
+    if run.get("schema_version") != jev_rank.RANK_RUN_SCHEMA or qver not in {jev_rank.LEGACY_QUESTION_SET_VERSION, jev_rank.QUESTION_SET_VERSION}:
         errors.append("Jev 运行或问题集版本不匹配")
+    is_v1_q = qver == jev_rank.LEGACY_QUESTION_SET_VERSION
+    q_fn = jev_rank.questions_for_v1 if is_v1_q else jev_rank.questions_for
+    remote_fields = jev_rank.REMOTE_CARD_FIELDS_V1 if is_v1_q else jev_rank.REMOTE_CARD_FIELDS
+    cfg_fields = run.get("configuration", {}).get("remote_card_fields")
+    if cfg_fields is not None and cfg_fields != list(remote_fields):
+        errors.append("Jev 远程字段契约与问题集版本不匹配")
     if run.get("profile") != profile or run.get("configuration", {}).get("mode") != "review":
         errors.append("Jev 画像或模式不匹配")
     items = run.get("records")
@@ -77,12 +84,12 @@ def validate_packet(packet, pool, profile, *, selected_ids=None):
         source_item = by_id[item_id] if check_pool else record.get("candidate_card")
         try:
             card = jev_rank.public_candidate_card(source_item)
-            questions = jev_rank.questions_for(profile, card)
-            state = {"data_scope": jev_rank.ALLOWED_SCOPE, "profile": jev_rank.remote_profile_context(profile), "candidate": jev_rank.remote_card(card)}
+            questions = q_fn(profile, card)
+            state = {"data_scope": jev_rank.ALLOWED_SCOPE, "profile": jev_rank.remote_profile_context(profile), "candidate": jev_rank.remote_card(card, remote_fields)}
             expected = jev_rank.json_fingerprint({"state": state, "questions": questions, "model": model})
             stored_card = record.get("candidate_card", {})
             if (record.get("input_fingerprint") != expected
-                    or jev_rank.remote_card(stored_card) != jev_rank.remote_card(card)
+                    or jev_rank.remote_card(stored_card, remote_fields) != jev_rank.remote_card(card, remote_fields)
                     or stored_card.get("abstract_sentences") != _expected_sentences(card["abstract"])):
                 errors.append(f"{item_id}: Jev 输入已过期")
             answers = record.get("answers")

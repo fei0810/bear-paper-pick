@@ -101,14 +101,20 @@ class JevRankTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             run, _ = jev_rank.run_rank(CONFIG, PROFILE, [item], directory, client=fake)
         sent_card = fake.calls[0][0]["candidate"]
+        sent_questions = fake.calls[0][1]
         sent_profile = fake.calls[0][0]["profile"]
+        self.assertEqual(run["question_set_version"], "paper-radar-jev-v2")
         self.assertEqual(set(sent_card), set(jev_rank.REMOTE_CARD_FIELDS))
-        for private in ("channel", "cites_seed", "private_note", "hard_risk"):
+        self.assertNotIn("abstract_sentences", sent_card)
+        self.assertEqual(set(sent_questions), {"layer", "fit", "match_axis", "negative_conflict", "evidence_readiness", "support_sentence"})
+        self.assertIn("canonical", sent_questions["layer"]["criteria"])
+        for private in ("channel", "cites_seed", "private_note", "hard_risk", "abstract_sentences"):
             self.assertNotIn(private, sent_card)
         self.assertEqual(set(sent_profile), {"positive_axes", "negative_axes", "logical_form", "language"})
         self.assertNotIn("private query words", json.dumps(fake.calls[0][0]))
-        # 本地审计记录保留完整卡片，方便复核
+        # 本地审计记录保留完整卡片与切句映射，方便复核
         self.assertEqual(run["records"][0]["candidate_card"]["channel"], "search:private query words")
+        self.assertEqual(len(run["records"][0]["candidate_card"]["abstract_sentences"]), 2)
         self.assertEqual(run["records"][0]["decision"]["route"], "human_review")
 
     def test_ineligible_candidates_are_skipped_without_stopping_the_run(self):

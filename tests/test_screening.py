@@ -300,6 +300,35 @@ class ScreeningTests(unittest.TestCase):
             fetch.write_json(receipt, root / "digest/receipt.json")
             self.assertEqual(sift.register(root / "digest/receipt.json", root / "candidates.json", root / "profile.json"), 1)
 
+    def test_legacy_jev_v1_question_set_packet_still_validates_and_blocks_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool, profile, selection = self.inputs(root)
+            card = jev_rank.public_candidate_card(pool[0])
+            q_v1 = jev_rank.questions_for_v1(profile, card)
+            self.assertIn("analogy_status", q_v1)
+            self.assertIn("transfer_boundary", q_v1)
+            state_v1 = {"data_scope": jev_rank.ALLOWED_SCOPE, "profile": jev_rank.remote_profile_context(profile),
+                        "candidate": jev_rank.remote_card(card, jev_rank.REMOTE_CARD_FIELDS_V1)}
+            answers_v1 = FakeClient().answers_for(state_v1, q_v1)
+            fp_v1 = jev_rank.json_fingerprint({"state": state_v1, "questions": q_v1, "model": "jev-1.13.0"})
+            dec_v1 = jev_rank.decision_from(answers_v1, [])
+            run_v1 = {
+                "schema_version": jev_rank.RANK_RUN_SCHEMA, "run_id": "legacy-v1", "created_at": "2026-09-29T00:00:00Z",
+                "status": "complete",
+                "configuration": {"model_requested": "jev-1.13.0", "mode": "review", "external_send_scope": jev_rank.ALLOWED_SCOPE,
+                                  "min_confidence": None, "remote_card_fields": list(jev_rank.REMOTE_CARD_FIELDS_V1)},
+                "question_set_version": "paper-radar-jev-v1", "profile": profile, "skipped": [], "deferred": [],
+                "records": [{"candidate_id": "W1", "input_fingerprint": fp_v1, "candidate_card": card,
+                             "answers": answers_v1, "problems": [], "response_model": "jev-1.13.0",
+                             "usage": {"input_tokens": 10, "output_tokens": 2}, "transport": {"attempts": 1}, "decision": dec_v1}],
+            }
+            packet_v1 = screening.make_packet(pool, profile, [], run=run_v1)
+            self.assertEqual(screening.validate_picks(selection, packet_v1, pool, profile), [])
+            bad_mix = copy.deepcopy(packet_v1)
+            bad_mix["jev_run"]["configuration"]["remote_card_fields"] = list(jev_rank.REMOTE_CARD_FIELDS)
+            self.assertTrue(any("远程字段契约" in e for e in screening.validate_packet(bad_mix, pool, profile)))
+
     def test_failed_channel_report_renders_explicit_failure_never_zero_results(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

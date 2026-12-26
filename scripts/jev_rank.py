@@ -47,13 +47,15 @@ API_BASE = "https://api.typesafe.ai/v1"
 DEFAULT_MODEL = "jev-1.13.0"
 DEFAULT_MODE = "review"
 ALLOWED_SCOPE = "public_metadata_and_english_abstract_only"
-QUESTION_SET_VERSION = "paper-radar-jev-v1"
+LEGACY_QUESTION_SET_VERSION = "paper-radar-jev-v1"
+QUESTION_SET_VERSION = "paper-radar-jev-v2"
 RANK_RUN_SCHEMA = "paper-radar-jev-rank-run-v3"
 MAX_ABSTRACT_CHARS = 24000
 # 429 限流、529 过载为官方文档列出的可重试错误；5xx 网关错误同样是瞬时故障。
 RETRYABLE_STATUS = {429, 500, 502, 503, 504, 529}
-# 只有这些候选字段会离开本机；channel、cites_seed、hard_risk 只留在本地审计记录。
-REMOTE_CARD_FIELDS = ("id", "doi", "title", "year", "venue", "abstract", "abstract_language", "abstract_sentences")
+# 只有这些候选字段会离开本机；channel、cites_seed、hard_risk、本地切句映射只留在本地审计记录。
+REMOTE_CARD_FIELDS = ("id", "doi", "title", "year", "venue", "abstract", "abstract_language")
+REMOTE_CARD_FIELDS_V1 = (*REMOTE_CARD_FIELDS, "abstract_sentences")
 
 
 from config import ConfigError, read_dotenv, resolve_env_file
@@ -270,9 +272,9 @@ def eligibility(candidate):
     return reasons
 
 
-def remote_card(card):
+def remote_card(card, fields=REMOTE_CARD_FIELDS):
     """只有公开书目字段离开本机。"""
-    return {key: card[key] for key in REMOTE_CARD_FIELDS if key in card}
+    return {key: card[key] for key in fields if key in card}
 
 
 def public_candidate_card(candidate):
@@ -356,30 +358,39 @@ def questions_for(profile, card):
         },
         "support_sentence": {
             "type": "choice",
-            "instructions": "Choose the one sentence from `candidate.abstract_sentences` that best supports the bounded relevance decision. Choose none if no sentence does.",
+            "instructions": "Choose the one sentence option from `candidate.abstract` that best supports the bounded relevance decision. Choose none if no sentence does.",
             "criteria": sentences,
         },
-        "analogy_status": {
-            "type": "choice",
-            "instructions": "Assess only whether `candidate` exposes a potentially transferable research structure. This never authorizes automatic cross-domain recommendation.",
-            "criteria": {
-                "direct": "A comparable structure is directly visible in the abstract.",
-                "adapt": "There may be an analogy, but domain adaptation is essential.",
-                "not_analogy": "No comparable structure is supported.",
-                "insufficient": "The abstract cannot support this judgment.",
-            },
-        },
-        "transfer_boundary": {
-            "type": "choice",
-            "instructions": "If an analogy exists, which transfer boundary is supported by the abstract? This is a review routing signal, not a factual conclusion.",
-            "criteria": {
-                "direct_borrow": "The abstract supports considering a directly analogous approach.",
-                "needs_adaptation": "The abstract supports an analogy but leaves material adaptation work.",
-                "do_not_transfer": "The abstract does not support transfer.",
-                "insufficient": "The abstract cannot support a transfer boundary.",
-            },
+    }
+
+
+def questions_for_v1(profile, card):
+    questions = questions_for(profile, card)
+    questions["support_sentence"] = {
+        **questions["support_sentence"],
+        "instructions": "Choose the one sentence from `candidate.abstract_sentences` that best supports the bounded relevance decision. Choose none if no sentence does.",
+    }
+    questions["analogy_status"] = {
+        "type": "choice",
+        "instructions": "Assess only whether `candidate` exposes a potentially transferable research structure. This never authorizes automatic cross-domain recommendation.",
+        "criteria": {
+            "direct": "A comparable structure is directly visible in the abstract.",
+            "adapt": "There may be an analogy, but domain adaptation is essential.",
+            "not_analogy": "No comparable structure is supported.",
+            "insufficient": "The abstract cannot support this judgment.",
         },
     }
+    questions["transfer_boundary"] = {
+        "type": "choice",
+        "instructions": "If an analogy exists, which transfer boundary is supported by the abstract? This is a review routing signal, not a factual conclusion.",
+        "criteria": {
+            "direct_borrow": "The abstract supports considering a directly analogous approach.",
+            "needs_adaptation": "The abstract supports an analogy but leaves material adaptation work.",
+            "do_not_transfer": "The abstract does not support transfer.",
+            "insufficient": "The abstract cannot support a transfer boundary.",
+        },
+    }
+    return questions
 
 
 def remote_profile_context(profile):
