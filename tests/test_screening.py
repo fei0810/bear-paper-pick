@@ -360,6 +360,36 @@ class ScreeningTests(unittest.TestCase):
             self.assertIn("2026-02-14（Crossref 完整日期）", (root / "digest/digest.md").read_text(encoding="utf-8"))
             self.assertEqual(sift.register(root / "digest/receipt.json", root / "candidates.json", root / "profile.json"), 1)
 
+    def test_version_links_show_in_review_and_validate_blocks_duplicate_versions_across_cs_and_journal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            preprint_cs = candidate("W_arxiv", doi="10.48550/arXiv.2601.00001", type="preprint", publication_date="2026-01-10",
+                                    version_links=[{"relation": "is-preprint-of", "doi": "10.5555/neurips.1", "target_id": "W_neurips", "source": "crossref"}])
+            formal_cs = candidate("W_neurips", doi="10.5555/neurips.1", type="proceedings-article", publication_date="2026-05-01",
+                                  version_links=[{"relation": "has-preprint", "doi": "10.48550/arxiv.2601.00001", "target_id": "W_arxiv", "source": "crossref"}])
+            pool, profile, _ = self.inputs(root, [preprint_cs, formal_cs])
+            self.assertEqual(screening.publication_role(formal_cs), "published")
+            self.assertEqual(screening.publication_role({"type": "journal-article", "doi": "10.1038/x"}), "published")
+            self.assertEqual(screening.publication_role(preprint_cs), "preprint")
+            packet_path = self.screen(root, client=FakeClient())
+            packet = sift.read(packet_path)
+            review_md = (root / "review/review.md").read_text(encoding="utf-8")
+            self.assertIn("## 版本血统提示", review_md)
+            self.assertIn("W_neurips（正式发表：proceedings-article）", review_md)
+            self.assertIn("W_arxiv（预印本/其他：preprint）", review_md)
+            # Selecting both preprint and proceedings-article in the same issue is blocked
+            both_sel = {"line": "test", "run_id": "vdup", "as_of": "2026-09-29", "picks": [
+                {"id": "W_neurips", "layer": "core", "why": "Formal conference version."},
+                {"id": "W_arxiv", "layer": "adjacent", "why": "Preprint of same work.", "screening_note": "Tried picking both."},
+            ]}
+            errs = sift.validate(both_sel, pool, profile, set(), [], packet)
+            self.assertTrue(any("同一作品的不同版本" in e and "proceedings-article" in e for e in errs))
+            # Selecting only the proceedings-article passes cleanly
+            single_sel = {"line": "test", "run_id": "vok", "as_of": "2026-09-29", "picks": [
+                {"id": "W_neurips", "layer": "core", "why": "Formal conference version."},
+            ]}
+            self.assertEqual(sift.validate(single_sel, pool, profile, set(), [], packet), [])
+
 
 if __name__ == "__main__":
     unittest.main()

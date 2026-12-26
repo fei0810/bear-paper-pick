@@ -22,6 +22,7 @@ Windows 没有 fcntl，那里仍须串行。
   author <姓名|Aid>                                 按姓名找 author.id；给 Aid 出档案（机构轨迹/被引/代表作，deep-read 人物层用）
   authorworks <Aid> [--since D] [--limit N] [--save F]
   refs <Wid> [Wid...] [--save F]                       种子参考文献并集与共引计数（经典层通道）
+  enrich <candidates.json> [id...] [--report F]   按需补齐权威摘要/原生英语标签与官方预印本版本血统
   s2 --pos id[,id...] [--neg id,...] [--limit N] [--save F]
                                                        S2 推荐，429 → exit 2
   bibtex <id> [id...]
@@ -58,40 +59,31 @@ MAX_BACKOFF_SECONDS = 10
 NETWORK_ERRORS = (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError)
 
 
-class UsageError(Exception):
-    """命令行用法错误，退出码 64。"""
-
-
-class StateError(ValueError):
-    """状态文件或数据不满足前置条件，退出码 65。"""
-
-
-class UpstreamError(RuntimeError):
-    """上游服务在重试后仍失败，退出码 3。"""
+class UsageError(Exception): """命令行用法错误，退出码 64。"""
+class StateError(ValueError): """状态文件或数据不满足前置条件，退出码 65。"""
+class UpstreamError(RuntimeError): """上游服务在重试后仍失败，退出码 3。"""
 
 
 def _backoff(attempt, retry_after=None):
     try:
-        if retry_after:
-            return max(0, min(float(retry_after), MAX_BACKOFF_SECONDS))
-    except ValueError:
-        pass
+        if retry_after: return max(0, min(float(retry_after), MAX_BACKOFF_SECONDS))
+    except ValueError: pass
     return min(2 ** attempt, MAX_BACKOFF_SECONDS)
 
 
-def get(url, headers=None, attempts=MAX_ATTEMPTS, sleeper=time.sleep):
-    """GET JSON；429、5xx、超时与连接错误按指数退避重试，其余 HTTP 错误立即抛出。"""
+def get(url, headers=None, attempts=MAX_ATTEMPTS, sleeper=time.sleep, body=None):
+    """GET/POST JSON；429、5xx、超时与连接错误按指数退避重试，其余 HTTP 错误立即抛出。"""
     h = {"User-Agent": "paper-radar/1.8.0"}
     if urllib.parse.urlsplit(url).hostname == "api.openalex.org":
         from config import setting
         key = setting("OPENALEX_API_KEY")
-        if key:
-            h["Authorization"] = "Bearer " + key
-    if headers:
-        h.update(headers)
+        if key: h["Authorization"] = "Bearer " + key
+    if headers: h.update(headers)
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+    if data is not None: h["Content-Type"] = "application/json"
     last_error = None
     for attempt in range(attempts):
-        req = urllib.request.Request(url, headers=h)
+        req = urllib.request.Request(url, data=data, headers=h, method="POST" if data is not None else "GET")
         try:
             with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT) as r:
                 try:
@@ -99,7 +91,9 @@ def get(url, headers=None, attempts=MAX_ATTEMPTS, sleeper=time.sleep):
                     if RAW_DIR:
                         destination = Path(RAW_DIR) / RUN_ID / (hashlib.sha256(url.encode()).hexdigest() + ".json")
                         write_json({"url": url, "fetched_at": utc_now(), "response": payload}, destination)
-                    REQUEST_LOG.append({"url": url, "count": (payload.get("meta") or {}).get("count"), "returned": len(payload.get("results", []))})
+                    cnt = (payload.get("meta") or {}).get("count") if isinstance(payload, dict) else (len(payload) if isinstance(payload, list) else None)
+                    ret = len(payload.get("results", [])) if isinstance(payload, dict) else (len(payload) if isinstance(payload, list) else 0)
+                    REQUEST_LOG.append({"url": url, "count": cnt, "returned": ret})
                     return payload
                 except ValueError as error:  # 上游返回了非 JSON（如错误页）
                     raise UpstreamError(f"响应不是 JSON：{url}") from error
@@ -122,17 +116,13 @@ def locked(path):
     lock_path = os.path.abspath(path) + ".lock"
     os.makedirs(os.path.dirname(lock_path), exist_ok=True)
     with open(lock_path, "a") as handle:
-        if fcntl:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            yield
+        if fcntl: fcntl.flock(handle, fcntl.LOCK_EX)
+        try: yield
         finally:
-            if fcntl:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+            if fcntl: fcntl.flock(handle, fcntl.LOCK_UN)
 
 def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-
 
 def identity_keys(item):
     """Canonical identifiers only; never guess that related works are versions."""
@@ -141,48 +131,35 @@ def identity_keys(item):
     for value in values:
         token = str(value or "").strip().lower()
         for prefix in ("https://openalex.org/", "http://openalex.org/", "https://doi.org/", "http://doi.org/", "doi:"):
-            if token.startswith(prefix):
-                token = token[len(prefix):]
-        if token.startswith("https://arxiv.org/abs/"):
-            token = "arxiv:" + token.rsplit("/", 1)[-1]
-        if token.startswith("10.48550/arxiv."):
-            token = "arxiv:" + token.split("arxiv.", 1)[1]
-        if token.startswith("arxiv:"):
-            token = re.sub(r"v[0-9]+$", "", token)
-        if token:
-            keys.add(token)
+            if token.startswith(prefix): token = token[len(prefix):]
+        if token.startswith("https://arxiv.org/abs/"): token = "arxiv:" + token.rsplit("/", 1)[-1]
+        if token.startswith("10.48550/arxiv."): token = "arxiv:" + token.split("arxiv.", 1)[1]
+        if token.startswith("arxiv:"): token = re.sub(r"v[0-9]+$", "", token)
+        if token: keys.add(token)
     return keys
-
 
 def list_works(params, limit):
     """Cursor paging with a caller budget and explicit truncation report."""
-    results, cursor, seen = [], "*", set()
-    total = 0
+    results, cursor, seen, total = [], "*", set(), 0
     while len(results) < limit and cursor and cursor not in seen:
         seen.add(cursor)
-        query = {**params, "cursor": cursor, "per-page": min(200, limit - len(results))}
-        page = get(BASE + "/works?" + urllib.parse.urlencode(query))
+        page = get(BASE + "/works?" + urllib.parse.urlencode({**params, "cursor": cursor, "per-page": min(200, limit - len(results))}))
         total = page["meta"]["count"]
         results.extend(page.get("results", []))
         cursor = page.get("meta", {}).get("next_cursor")
-        if not page.get("results"):
-            break
+        if not page.get("results"): break
     LIMIT_NOTES.append({"total": total, "returned": len(results), "truncated": len(results) < total, "limit": limit})
     print(f"# 命中 {total}，本次取回 {len(results)}，截断 {len(results) < total}")
     return {"meta": {"count": total, "truncated": len(results) < total}, "results": results}
 
-
 def norm_id(s):
     s = str(s).strip()
-    for pre in ("https://doi.org/", "http://doi.org/", "doi:", "DOI:",
-                "https://openalex.org/", "http://openalex.org/"):
+    for pre in ("https://doi.org/", "http://doi.org/", "doi:", "DOI:", "https://openalex.org/", "http://openalex.org/"):
         if s.lower().startswith(pre.lower()): s = s[len(pre):]
     low = s.lower()
     for pre in ("https://arxiv.org/abs/", "http://arxiv.org/abs/", "arxiv:"):
-        if low.startswith(pre):
-            return "doi:10.48550/arXiv." + re.sub(r"v\d+$", "", s[len(pre):])
-    if s.startswith("10."): return f"doi:{s}"
-    return s
+        if low.startswith(pre): return "doi:10.48550/arXiv." + re.sub(r"v\d+$", "", s[len(pre):])
+    return f"doi:{s}" if s.startswith("10.") else s
 
 def abstract(inv):
     if not inv: return ""
@@ -192,18 +169,14 @@ def abstract(inv):
 def doi_key(value):
     value = str(value or "").strip().lower()
     for prefix in ("https://doi.org/", "http://doi.org/", "doi:"):
-        if value.startswith(prefix):
-            value = value[len(prefix):]
+        if value.startswith(prefix): value = value[len(prefix):]
     return value or None
 
 def load_list(path, label):
     """Load a JSON list and fail before a damaged state is overwritten."""
-    if not os.path.exists(path):
-        return []
-    with open(path, encoding="utf-8") as f:
-        value = json.load(f)
-    if not isinstance(value, list):
-        raise StateError(f"{label} 必须是 JSON 数组：{path}")
+    if not os.path.exists(path): return []
+    with open(path, encoding="utf-8") as f: value = json.load(f)
+    if not isinstance(value, list): raise StateError(f"{label} 必须是 JSON 数组：{path}")
     if any(not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"] for item in value):
         raise StateError(f"{label} 的每条记录须有非空字符串 id：{path}")
     return value
@@ -215,40 +188,27 @@ def write_json(value, path):
     fd, tmp_path = tempfile.mkstemp(prefix=".paper-radar-", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(value, f, ensure_ascii=False, indent=1)
-            f.write("\n")
+            json.dump(value, f, ensure_ascii=False, indent=1); f.write("\n")
         os.replace(tmp_path, path)
     except Exception:
-        try:
-            os.unlink(tmp_path)
-        except FileNotFoundError:
-            pass
+        with contextlib.suppress(FileNotFoundError): os.unlink(tmp_path)
         raise
 
 def record(w, channel):
     loc = w.get("best_oa_location") or {}
     text = abstract(w.get("abstract_inverted_index"))
     return {
-        "id": w["id"].split("/")[-1],
-        "doi": (w.get("doi") or "").replace("https://doi.org/", ""),
-        "title": w.get("display_name") or "",
-        "year": w.get("publication_year"),
-        "publication_date": w.get("publication_date"),
-        "type": w.get("type"),
-        "is_retracted": bool(w.get("is_retracted")),
-        "topics": w.get("topics") or [],
+        "id": w["id"].split("/")[-1], "doi": (w.get("doi") or "").replace("https://doi.org/", ""),
+        "title": w.get("display_name") or "", "year": w.get("publication_year"),
+        "publication_date": w.get("publication_date"), "type": w.get("type"),
+        "is_retracted": bool(w.get("is_retracted")), "topics": w.get("topics") or [],
         "citation_percentile": (w.get("citation_normalized_percentile") or {}).get("value"),
-        "cited_by_count": w.get("cited_by_count"),
-        "fetched_at": utc_now(),
-        "run_id": RUN_ID,
+        "cited_by_count": w.get("cited_by_count"), "fetched_at": utc_now(), "run_id": RUN_ID,
         "venue": ((w.get("primary_location") or {}).get("source") or {}).get("display_name"),
         "authors": [a["author"]["display_name"] for a in (w.get("authorships") or [])],
-        "abstract": text,
         # OpenAlex 的 language 由标题与摘要自动检测；没有摘要时不再标注摘要语言。
-        "abstract_language": (w.get("language") or None) if text else None,
-        "pdf": loc.get("pdf_url") or loc.get("landing_page_url"),
-        "channel": channel,
-        "cites_seed": None,
+        "abstract": text, "abstract_language": (w.get("language") or None) if text else None,
+        "pdf": loc.get("pdf_url") or loc.get("landing_page_url"), "channel": channel, "cites_seed": None,
     }
 
 def brief(r, with_abstract=True):
@@ -381,6 +341,195 @@ def verify_metadata(path, paper_ids):
     return [item for item in pool if item["id"] in changes]
 
 
+PREPRINT_DOI_PREFIXES = ("10.1101/", "10.64898/", "10.48550/arxiv.", "10.21203/rs.")
+BIOMED_DOI_PREFIXES = ("10.1101/", "10.64898/", "10.1056/", "10.1001/", "10.1136/", "10.1200/",
+                       "10.1158/", "10.1186/", "10.1371/", "10.7554/", "10.1016/j.annonc",
+                       "10.1016/s0140-6736", "10.1016/j.cell", "10.1016/j.ccell")
+RECIPROCAL_REL = {"is-preprint-of": "has-preprint", "published_doi": "has-preprint",
+                  "has-preprint": "is-preprint-of", "is-version-of": "has-version", "has-version": "is-version-of"}
+
+
+def _clean_abstract(text):
+    if not text: return ""
+    cleaned = html.unescape(re.sub(r"<[^>]+>", " ", str(text)))
+    cleaned = re.sub(r"^(?:Abstract|ABSTRACT|Summary|SUMMARY)\b[:.\s]*", "", cleaned.strip())
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def _is_biomed(item, doi):
+    if item.get("pmid") or item.get("pmcid") or doi.startswith(BIOMED_DOI_PREFIXES):
+        return True
+    if any(str(a).lower().startswith(("pmid:", "pmc")) for a in (item.get("aliases") or [])):
+        return True
+    return any(((t.get("domain") or {}).get("display_name") in {"Health Sciences", "Life Sciences"}) for t in (item.get("topics") or []) if isinstance(t, dict))
+
+
+def _native_lang_tag(raw, en_codes):
+    code = str(raw or "").strip().lower()
+    if not code: return None
+    return "en" if code in en_codes else "non_en"
+
+
+def enrich_pool(path, paper_ids=None):
+    """On-demand S2 batch (strict DOI match), Crossref relation, and biomedical Europe PMC enrichment."""
+    from config import setting
+    pool = load_list(path, "candidates.json")
+    by_id = {item["id"]: item for item in pool}
+    if paper_ids:
+        missing = [pid for pid in paper_ids if pid not in by_id]
+        if missing: raise StateError("不在池中：" + ", ".join(missing))
+        targets = [by_id[pid] for pid in dict.fromkeys(paper_ids)]
+    else:
+        targets = pool
+    doi_items = {}
+    for item in pool:
+        d = doi_key(item.get("doi"))
+        if d and d.startswith("10."): doi_items.setdefault(d, []).append(item)
+    target_dois = list(dict.fromkeys(d for it in targets if (d := doi_key(it.get("doi"))) and d.startswith("10.")))
+    need_abs = {d for it in targets if (d := doi_key(it.get("doi"))) and d.startswith("10.")
+                and (not (it.get("abstract") or "").strip() or str(it.get("abstract_language") or "").strip().lower() != "en")}
+    is_pre = lambda it, d: str(it.get("type") or "").lower() in {"preprint", "posted-content"} or d.startswith(PREPRINT_DOI_PREFIXES)
+    rel_dois = target_dois if paper_ids else [d for d in target_dois if d in need_abs or any(is_pre(it, d) for it in doi_items.get(d, ()))]
+
+    s2_abs = {}
+    if need_abs:
+        s2_key = setting("SEMANTIC_SCHOLAR_API_KEY", aliases=("S2_API_KEY",))
+        hdr = {"x-api-key": s2_key} if s2_key else None
+        ordered_need = [d for d in target_dois if d in need_abs]
+        for start in range(0, len(ordered_need), 200):
+            chunk = ordered_need[start:start + 200]
+            chunk_set, batch_hits, ambiguous = set(chunk), {}, set()
+            try:
+                rows = get(f"{S2BASE}/graph/v1/paper/batch?fields=paperId,title,abstract,externalIds", hdr, body={"ids": [f"DOI:{d}" for d in chunk]})
+            except urllib.error.HTTPError as err:
+                if err.code in {401, 403, 429}:
+                    LIMIT_NOTES.append({"source": "s2_batch", "skipped_http": err.code})
+                    break
+                raise
+            for row in (rows if isinstance(rows, list) else []):
+                if not isinstance(row, dict): continue
+                rdoi = doi_key((row.get("externalIds") or {}).get("DOI"))
+                if not rdoi or rdoi not in chunk_set or rdoi in ambiguous: continue
+                ab = _clean_abstract(row.get("abstract"))
+                if rdoi in batch_hits and batch_hits[rdoi] != ab:
+                    ambiguous.add(rdoi); batch_hits.pop(rdoi, None); continue
+                if ab: batch_hits[rdoi] = ab
+            s2_abs.update(batch_hits)
+
+    cr_abs, cr_lang, edges = {}, {}, []
+    for start in range(0, len(rel_dois), 35):
+        chunk = rel_dois[start:start + 35]
+        chunk_set = set(chunk)
+        filt = ",".join(f"doi:{d}" for d in chunk)
+        msg = (get(f"https://api.crossref.org/works?{urllib.parse.urlencode({'filter': filt, 'rows': len(chunk)})}").get("message") or {})
+        for row in (msg.get("items") or []):
+            if not isinstance(row, dict): continue
+            rdoi = doi_key(row.get("DOI"))
+            if not rdoi or rdoi not in chunk_set: continue
+            ab = _clean_abstract(row.get("abstract"))
+            if ab: cr_abs[rdoi] = ab
+            ltag = _native_lang_tag(row.get("language"), {"en", "eng"})
+            if ltag: cr_lang[rdoi] = ltag
+            for rk in ("is-preprint-of", "has-preprint", "is-version-of", "has-version"):
+                for entry in ((row.get("relation") or {}).get(rk) or []):
+                    if isinstance(entry, dict) and (entry.get("id-type") or "doi").lower() == "doi":
+                        tdoi = doi_key(entry.get("id"))
+                        if tdoi and tdoi.startswith("10.") and tdoi != rdoi:
+                            edges.append((rdoi, rk, tdoi, "crossref"))
+
+    cr_preprint_linked = {src for src, rk, _, _ in edges if rk == "is-preprint-of"}
+    for d in rel_dois:
+        if d.startswith(("10.1101/", "10.64898/")) and d not in cr_preprint_linked:
+            servers = ("medrxiv", "biorxiv") if d.startswith("10.64898/") else ("biorxiv", "medrxiv")
+            for srv in servers:
+                try:
+                    bx = get(f"https://api.biorxiv.org/pubs/{srv}/{urllib.parse.quote(d, safe='/')}/na/json")
+                except urllib.error.HTTPError as err:
+                    if err.code == 404: continue
+                    raise
+                coll = (bx.get("collection") or []) if isinstance(bx, dict) else []
+                if coll and isinstance(coll[-1], dict):
+                    pdoi = doi_key(coll[-1].get("published_doi") or coll[-1].get("published"))
+                    if pdoi and pdoi.startswith("10.") and pdoi != d:
+                        edges.append((d, "published_doi", pdoi, "biorxiv"))
+                    break
+
+    ep_abs, ep_lang = {}, {}
+    biomed_dois = [d for d in rel_dois if any(_is_biomed(it, d) for it in doi_items.get(d, ()))
+                   and (d in need_abs or d.startswith(("10.1101/", "10.64898/")))]
+    for start in range(0, len(biomed_dois), 10):
+        chunk = biomed_dois[start:start + 10]
+        chunk_set = set(chunk)
+        q = urllib.parse.urlencode({"query": " OR ".join(f'DOI:"{d}"' for d in chunk), "format": "json", "resultType": "core", "pageSize": 30})
+        res = get(f"https://www.ebi.ac.uk/europepmc/webservices/rest/search?{q}")
+        for row in (((res.get("resultList") if isinstance(res, dict) else None) or {}).get("result") or []):
+            if not isinstance(row, dict): continue
+            rdoi = doi_key(row.get("doi"))
+            if not rdoi or rdoi not in chunk_set: continue
+            ltag = _native_lang_tag(row.get("language"), {"eng", "en"})
+            if ltag == "non_en" or (ltag == "en" and ep_lang.get(rdoi) != "non_en"):
+                ep_lang[rdoi] = ltag
+            ab = _clean_abstract(row.get("abstractText"))
+            if ab and (rdoi not in ep_abs or ltag == "en"):
+                ep_abs[rdoi] = ab
+            for cc in (((row.get("commentCorrectionList") or {}).get("commentCorrection")) or []):
+                if isinstance(cc, dict) and cc.get("type") in {"Preprint of", "Preprint in"}:
+                    m = re.search(r"10\.\d{4,9}/[^\s,;)\]]+", str(cc.get("reference") or ""))
+                    tdoi = doi_key(m.group(0).rstrip(".")) if m else None
+                    if tdoi and tdoi.startswith("10.") and tdoi != rdoi:
+                        edges.append((rdoi, "is-preprint-of" if cc["type"] == "Preprint of" else "has-preprint", tdoi, "europepmc"))
+
+    abs_added = lang_confirmed = links_added = 0
+    with locked(path):
+        pool = load_list(path, "candidates.json")
+        pool_by_doi = {}
+        for it in pool:
+            if (d := doi_key(it.get("doi"))) and d.startswith("10."):
+                pool_by_doi.setdefault(d, []).append(it)
+        target_set = set(target_dois)
+        for it in pool:
+            d = doi_key(it.get("doi"))
+            if not d or d not in target_set: continue
+            had_abs = bool((it.get("abstract") or "").strip())
+            orig_en = had_abs and str(it.get("abstract_language") or "").strip().lower() == "en"
+            if not had_abs:
+                for src_name, store in (("europepmc", ep_abs), ("crossref", cr_abs), ("s2", s2_abs)):
+                    if store.get(d):
+                        it["abstract"] = store[d]
+                        it["abstract_source"] = src_name
+                        abs_added += 1
+                        break
+            has_non_en = (ep_lang.get(d) == "non_en") or (cr_lang.get(d) == "non_en")
+            if bool((it.get("abstract") or "").strip()) and not has_non_en and not orig_en:
+                lang_src = "europepmc" if ep_lang.get(d) == "en" else ("crossref" if cr_lang.get(d) == "en" else None)
+                if lang_src:
+                    it["abstract_language"] = "en"
+                    it["language_source"] = lang_src
+                    lang_confirmed += 1
+
+        def add_link(item, rel, target_doi, target_id, src):
+            nonlocal links_added
+            links = item.setdefault("version_links", [])
+            entry = {"relation": rel, "doi": target_doi, "target_id": target_id, "source": src}
+            if entry not in links:
+                links.append(entry)
+                links_added += 1
+
+        for src_doi, rel, dst_doi, provider in edges:
+            src_items, dst_items = pool_by_doi.get(src_doi, []), pool_by_doi.get(dst_doi, [])
+            for s_it in src_items:
+                if dst_items:
+                    for d_it in dst_items:
+                        if d_it["id"] != s_it["id"]:
+                            add_link(s_it, rel, dst_doi, d_it["id"], provider)
+                            add_link(d_it, RECIPROCAL_REL[rel], src_doi, s_it["id"], provider)
+                else:
+                    add_link(s_it, rel, dst_doi, None, provider)
+        write_json(pool, path)
+    print(f"# 补全检查 {len(target_dois)} 篇｜新增摘要 {abs_added}｜原生英文确认 {lang_confirmed}｜官方版本关联 {links_added}")
+    return pool
+
+
 def bibtex_escape(value):
     replacements = {"\\": r"\textbackslash{}", "{": r"\{", "}": r"\}", "&": r"\&", "%": r"\%", "$": r"\$", "#": r"\#", "_": r"\_", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"}
     return "".join(replacements.get(c, c) for c in str(value))
@@ -461,143 +610,92 @@ def _archive_pool_unlocked(path, maximum):
 
 def read_id_file(path):
     """Read newline-delimited IDs/DOIs or JSON list / {'items': [...]} discovery export."""
-    try:
-        text = Path(path).read_text(encoding="utf-8")
-    except OSError as error:
-        raise StateError(f"无法读取输入文件：{path}") from error
+    try: text = Path(path).read_text(encoding="utf-8")
+    except OSError as error: raise StateError(f"无法读取输入文件：{path}") from error
     stripped = text.strip()
-    if not stripped:
-        raise StateError(f"输入文件为空：{path}")
+    if not stripped: raise StateError(f"输入文件为空：{path}")
     if stripped[0] in "[{":
-        try:
-            data = json.loads(stripped)
-        except json.JSONDecodeError as error:
-            raise StateError(f"输入 JSON 无法解析：{path}") from error
+        try: data = json.loads(stripped)
+        except json.JSONDecodeError as error: raise StateError(f"输入 JSON 无法解析：{path}") from error
         items = data.get("items") if isinstance(data, dict) else data
-        if not isinstance(items, list):
-            raise StateError(f"JSON 导入文件须为数组或含 items 数组的对象：{path}")
-        out = []
-        for entry in items:
-            if isinstance(entry, str) and entry.strip():
-                out.append(entry.strip())
-            elif isinstance(entry, dict):
-                val = entry.get("id") or entry.get("doi")
-                if isinstance(val, str) and val.strip():
-                    out.append(val.strip())
-        if not out:
-            raise StateError(f"JSON 导入文件未包含有效 id 或 doi：{path}")
+        if not isinstance(items, list): raise StateError(f"JSON 导入文件须为数组或含 items 数组的对象：{path}")
+        out = [val.strip() for entry in items for val in ([entry] if isinstance(entry, str) else [entry.get("id") or entry.get("doi")] if isinstance(entry, dict) else []) if isinstance(val, str) and val.strip()]
+        if not out: raise StateError(f"JSON 导入文件未包含有效 id 或 doi：{path}")
         return out
-    ids = []
-    for line in text.splitlines():
-        ids.extend(line.split("#", 1)[0].split())
-    if not ids:
-        raise StateError(f"输入文件未包含有效标识：{path}")
+    ids = [tok for line in text.splitlines() for tok in line.split("#", 1)[0].split()]
+    if not ids: raise StateError(f"输入文件未包含有效标识：{path}")
     return ids
-
 
 def _fetch_works_ordered(raw_ids, select=None):
     """Fetch works preserving input order; batch pure W-IDs (<=50/call) and detect missing IDs."""
     ordered = list(dict.fromkeys(norm_id(x) for x in raw_ids))
-    w_ids = [nid for nid in ordered if re.fullmatch(r"W\d+", nid)]
-    fetched = {}
+    w_ids, fetched = [nid for nid in ordered if re.fullmatch(r"W\d+", nid)], {}
     if len(w_ids) > 1:
         for start in range(0, len(w_ids), 50):
             chunk = w_ids[start:start + 50]
-            params = {"filter": "ids.openalex:" + "|".join(chunk), "per-page": len(chunk)}
-            if select:
-                params["select"] = select
-            results = get(f"{BASE}/works?{urllib.parse.urlencode(params)}").get("results", [])
-            for w in results:
+            params = {"filter": "ids.openalex:" + "|".join(chunk), "per-page": len(chunk), **({"select": select} if select else {})}
+            for w in get(f"{BASE}/works?{urllib.parse.urlencode(params)}").get("results", []):
                 fetched[w["id"].split("/")[-1]] = w
             missing = [wid for wid in chunk if wid not in fetched]
-            if missing:
-                raise UpstreamError("OpenAlex 批量查询缺少 ID：" + ", ".join(missing))
+            if missing: raise UpstreamError("OpenAlex 批量查询缺少 ID：" + ", ".join(missing))
     for nid in ordered:
         if nid not in fetched:
-            suffix = f"?{urllib.parse.urlencode({'select': select})}" if select else ""
-            fetched[nid] = get(f"{BASE}/works/{nid}{suffix}")
+            fetched[nid] = get(f"{BASE}/works/{nid}" + (f"?{urllib.parse.urlencode({'select': select})}" if select else ""))
     return [fetched[nid] for nid in ordered]
 
-
 def _sanitize_error(error):
-    if isinstance(error, urllib.error.HTTPError):
-        return f"HTTP {error.code}"
-    return re.sub(r"https?://\S+", "<url>", f"{type(error).__name__}: {error}")[:200]
-
+    return f"HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else re.sub(r"https?://\S+", "<url>", f"{type(error).__name__}: {error}")[:200]
 
 def _write_report(report_path, cmd, status, returned=0, **extra):
-    if not report_path:
-        return
-    payload = {"schema_version": "paper-radar-fetch-run-v1", "run_id": RUN_ID, "created_at": utc_now(),
-               "channel": cmd, "status": status, "returned": returned, "requests": REQUEST_LOG, "limits": LIMIT_NOTES}
-    payload.update(extra)
-    write_json(payload, report_path)
-
+    if report_path:
+        write_json({"schema_version": "paper-radar-fetch-run-v1", "run_id": RUN_ID, "created_at": utc_now(),
+                    "channel": cmd, "status": status, "returned": returned, "requests": REQUEST_LOG, "limits": LIMIT_NOTES, **extra}, report_path)
 
 def main():
     global RAW_DIR, RUN_ID
-    RUN_ID = uuid.uuid4().hex
-    RAW_DIR = None
-    REQUEST_LOG.clear()
-    LIMIT_NOTES.clear()
+    RUN_ID, RAW_DIR = uuid.uuid4().hex, None
+    REQUEST_LOG.clear(); LIMIT_NOTES.clear()
     args = sys.argv[1:]
-    if args in (["--help"], ["-h"]):
-        print(__doc__); return
-    if not args: print(__doc__); return
+    if not args or args in (["--help"], ["-h"]): print(__doc__); return
     cmd, rest = args[0], args[1:]
     valid_flags = {"--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--noabstract", "--verbose", "--force"}
     unknown = [x for x in rest if x.startswith("--") and x not in valid_flags]
     if unknown: raise UsageError("未知参数：" + ", ".join(unknown))
     def opt(n, d=None):
-        if n not in rest:
-            return d
+        if n not in rest: return d
         i = rest.index(n)
-        if i + 1 >= len(rest) or rest[i + 1].startswith("--"):
-            raise UsageError(f"{n} 后缺少取值")
+        if i + 1 >= len(rest) or rest[i + 1].startswith("--"): raise UsageError(f"{n} 后缺少取值")
         return rest[i + 1]
     def int_opt(n, d):
         value = opt(n, d)
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            raise UsageError(f"{n} 需要整数，收到 {value!r}") from None
+        try: return int(value)
+        except (TypeError, ValueError): raise UsageError(f"{n} 需要整数，收到 {value!r}") from None
     def words():
         out, skip_next = [], False
         val_flags = ("--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file")
         for a in rest:
             if skip_next: skip_next = False; continue
             if a in val_flags: skip_next = True; continue
-            if a.startswith("--"): continue
-            out.append(a)
+            if not a.startswith("--"): out.append(a)
         return out
     def first_arg(what):
-        if not rest or rest[0].startswith("--"):
-            raise UsageError(f"{cmd} 需要 {what}")
+        if not rest or rest[0].startswith("--"): raise UsageError(f"{cmd} 需要 {what}")
         return rest[0]
     def need_words(what):
         w = words()
-        if not w:
-            raise UsageError(f"{cmd} 需要 {what}")
+        if not w: raise UsageError(f"{cmd} 需要 {what}")
         return w
     since, to, limit = opt("--since"), opt("--to"), int_opt("--limit", "25")
-    save_path = opt("--save")
-    report_path = opt("--report")
-    if limit < 1 or limit > 5000:
-        raise UsageError("--limit 必须在 1 到 5000 之间")
-    RAW_DIR = opt("--raw-dir")
+    save_path, report_path, RAW_DIR = opt("--save"), opt("--report"), opt("--raw-dir")
+    if limit < 1 or limit > 5000: raise UsageError("--limit 必须在 1 到 5000 之间")
     for value in (since, to):
         if value:
-            try:
-                datetime.date.fromisoformat(value)
-            except ValueError:
-                raise UsageError("日期须为 YYYY-MM-DD") from None
-    if since and to and since > to:
-        raise UsageError("--since 不可晚于 --to")
+            try: datetime.date.fromisoformat(value)
+            except ValueError: raise UsageError("日期须为 YYYY-MM-DD") from None
+    if since and to and since > to: raise UsageError("--since 不可晚于 --to")
     def display(text):
-        if not save_path or "--verbose" in rest:
-            print(text)
-    out = []
-    returned_count = None
+        if not save_path or "--verbose" in rest: print(text)
+    out, returned_count = [], None
 
     try:
         if cmd == "verify":
@@ -605,6 +703,9 @@ def main():
             if len(positional) < 2:
                 raise UsageError("用法: verify candidates.json ID [ID...]")
             out = verify_metadata(positional[0], positional[1:])
+        elif cmd == "enrich":
+            positional = need_words("候选池路径")
+            out = enrich_pool(positional[0], positional[1:] or None)
         elif cmd == "work":
             raw_ids = list(words())
             if opt("--from-file"):

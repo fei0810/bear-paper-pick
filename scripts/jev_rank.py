@@ -50,18 +50,13 @@ from config import ConfigError, read_dotenv, resolve_env_file
 
 class ApiError(RuntimeError):
     def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
-
+        super().__init__(message); self.status = status
 
 def utc_now():
     return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
-
 def json_fingerprint(value):
-    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 def write_json(value, path):
     path = Path(path)
@@ -69,48 +64,30 @@ def write_json(value, path):
     fd, temp_path = tempfile.mkstemp(prefix=".paper-radar-", suffix=".tmp", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
+            json.dump(value, handle, ensure_ascii=False, indent=2); handle.write("\n")
         os.replace(temp_path, path)
     except Exception:
-        try:
-            os.unlink(temp_path)
-        except FileNotFoundError:
-            pass
+        try: os.unlink(temp_path)
+        except FileNotFoundError: pass
         raise
-
 
 def load_config(env_file=None, environ=None):
     environ = os.environ if environ is None else environ
     env_file = resolve_env_file(env_file, environ)
     file_values = read_dotenv(env_file)
-
-    def choose(name, default=""):
-        return environ.get(name) or file_values.get(name) or default
-
+    choose = lambda name, default="": environ.get(name) or file_values.get(name) or default
     key = choose("TYPESAFE_API_KEY")
-    if not key.strip():
-        raise ConfigError(f"未找到 TYPESAFE_API_KEY。请在 {env_file} 中设置，或显式提供环境变量。")
-    model = choose("JEV_MODEL", DEFAULT_MODEL).strip()
-    mode = choose("JEV_MODE", DEFAULT_MODE).strip()
-    scope = choose("JEV_EXTERNAL_SEND_SCOPE", ALLOWED_SCOPE).strip()
-    if mode not in {"shadow", "review"}:
-        raise ConfigError("JEV_MODE 目前只允许 shadow 或 review；apply 需待独立校准后开放")
-    if scope != ALLOWED_SCOPE:
-        raise ConfigError("首发只允许 JEV_EXTERNAL_SEND_SCOPE=public_metadata_and_english_abstract_only")
-    if not model:
-        raise ConfigError("JEV_MODEL 不能为空")
-    raw_confidence = choose("JEV_MIN_CONFIDENCE").strip()
-    min_confidence = None
+    if not key.strip(): raise ConfigError(f"未找到 TYPESAFE_API_KEY。请在 {env_file} 中设置，或显式提供环境变量。")
+    model, mode, scope = choose("JEV_MODEL", DEFAULT_MODEL).strip(), choose("JEV_MODE", DEFAULT_MODE).strip(), choose("JEV_EXTERNAL_SEND_SCOPE", ALLOWED_SCOPE).strip()
+    if mode not in {"shadow", "review"}: raise ConfigError("JEV_MODE 目前只允许 shadow 或 review；apply 需待独立校准后开放")
+    if scope != ALLOWED_SCOPE: raise ConfigError("首发只允许 JEV_EXTERNAL_SEND_SCOPE=public_metadata_and_english_abstract_only")
+    if not model: raise ConfigError("JEV_MODEL 不能为空")
+    raw_confidence, min_confidence = choose("JEV_MIN_CONFIDENCE").strip(), None
     if raw_confidence:
-        try:
-            min_confidence = float(raw_confidence)
-        except ValueError:
-            raise ConfigError("JEV_MIN_CONFIDENCE 必须是 0 到 1 之间的数") from None
-        if not 0 <= min_confidence <= 1:
-            raise ConfigError("JEV_MIN_CONFIDENCE 必须是 0 到 1 之间的数")
-    return {"api_key": key, "model": model, "mode": mode, "scope": scope,
-            "min_confidence": min_confidence, "env_file": str(env_file)}
+        try: min_confidence = float(raw_confidence)
+        except ValueError: raise ConfigError("JEV_MIN_CONFIDENCE 必须是 0 到 1 之间的数") from None
+        if not 0 <= min_confidence <= 1: raise ConfigError("JEV_MIN_CONFIDENCE 必须是 0 到 1 之间的数")
+    return {"api_key": key, "model": model, "mode": mode, "scope": scope, "min_confidence": min_confidence, "env_file": str(env_file)}
 
 
 DEFAULT_CONCURRENCY = 4
@@ -542,29 +519,19 @@ def cached_or_evaluate(client, out_dir, state, questions, *, quota=None):
 
 
 def decision_from(answers, problems, min_confidence=None):
-    """由代码决定复核路由与优先级。
-
-    所有候选都进入人工复核；flags 说明需要人注意的原因。priority =
-    可用层（非 exclude / insufficient）的概率之和 × fit 期望 ÷ 3，答案有问题时为 0。
-    min_confidence 为 None 时只记录 confidence、不据此标记，等冻结样本校准后再设。
-    """
+    """由代码决定复核路由与优先级：priority = 可用层概率之和 × fit ÷ 3，答案异常时归零。"""
     flags = list(problems)
     answers = {key: value if isinstance(value, dict) else {} for key, value in answers.items()}
     layer = answers.get("layer") if isinstance(answers.get("layer"), dict) else {}
-    if layer.get("choice") in {"cross_domain", "canonical"}:
-        flags.append("layer_requires_independent_evidence")
-    if layer.get("choice") in {"exclude", "insufficient"}:
-        flags.append(f"layer={layer.get('choice')}")
+    if layer.get("choice") in {"cross_domain", "canonical"}: flags.append("layer_requires_independent_evidence")
+    if layer.get("choice") in {"exclude", "insufficient"}: flags.append(f"layer={layer.get('choice')}")
     confidence = layer.get("confidence")
     if min_confidence is not None and (not isinstance(confidence, (int, float)) or confidence < min_confidence):
         flags.append("low_confidence")
     conflict = (answers.get("negative_conflict") or {}).get("noul")
-    if isinstance(conflict, (int, float)) and conflict >= 0.5:
-        flags.append("negative_axis_conflict")
-    if (answers.get("evidence_readiness") or {}).get("choice") != "abstract_enough":
-        flags.append("evidence_not_abstract_level")
-    if (answers.get("support_sentence") or {}).get("choice") == "none":
-        flags.append("no_support_sentence")
+    if isinstance(conflict, (int, float)) and conflict >= 0.5: flags.append("negative_axis_conflict")
+    if (answers.get("evidence_readiness") or {}).get("choice") != "abstract_enough": flags.append("evidence_not_abstract_level")
+    if (answers.get("support_sentence") or {}).get("choice") == "none": flags.append("no_support_sentence")
     probabilities = layer.get("probabilities") if isinstance(layer.get("probabilities"), dict) else {}
     usable = sum(p for k, p in probabilities.items() if k not in {"exclude", "insufficient"} and isinstance(p, (int, float)))
     fit = (answers.get("fit") or {}).get("score")
@@ -572,34 +539,20 @@ def decision_from(answers, problems, min_confidence=None):
     priority = 0.0 if problems else round(min(1.0, usable / (sum(probabilities.values()) or 1)) * fit / 3, 4)
     return {"route": "human_review", "flags": flags, "priority": priority, "layer_confidence": confidence}
 
-
 def _rank_run(config, profile, records, skipped, status, error=None):
-    run = {
-        "schema_version": RANK_RUN_SCHEMA,
-        "run_id": str(uuid.uuid4()),
-        "created_at": utc_now(),
-        "status": status,
-        "configuration": {"model_requested": config["model"], "mode": config["mode"],
-                          "external_send_scope": config["scope"], "min_confidence": config.get("min_confidence"),
-                          "remote_card_fields": list(REMOTE_CARD_FIELDS)},
-        "question_set_version": QUESTION_SET_VERSION,
-        "profile": profile,
-        "records": records,
-        "skipped": skipped,
-        "selection_policy": "shadow keeps input order; review orders by code-computed priority; every record needs human review",
-    }
-    if error is not None:
-        run["error"] = error
+    run = {"schema_version": RANK_RUN_SCHEMA, "run_id": str(uuid.uuid4()), "created_at": utc_now(), "status": status,
+           "configuration": {"model_requested": config["model"], "mode": config["mode"], "external_send_scope": config["scope"],
+                             "min_confidence": config.get("min_confidence"), "remote_card_fields": list(REMOTE_CARD_FIELDS)},
+           "question_set_version": QUESTION_SET_VERSION, "profile": profile, "records": records, "skipped": skipped,
+           "selection_policy": "shadow keeps input order; review orders by code-computed priority; every record needs human review"}
+    if error is not None: run["error"] = error
     return run
-
 
 def preflight(profile, candidates, out_dir, limit=None, seen=None):
     from fetch import identity_keys, load_list, seed_identity
     validate_profile(profile)
-    if not isinstance(candidates, list):
-        raise ValueError("candidates.json 必须为 JSON 数组")
-    if limit is not None and limit < 1:
-        raise ValueError("limit 必须为正整数")
+    if not isinstance(candidates, list): raise ValueError("candidates.json 必须为 JSON 数组")
+    if limit is not None and limit < 1: raise ValueError("limit 必须为正整数")
     ids, dois = seed_identity(out_dir)
     seeds = set().union(*(identity_keys(x) for x in [*profile["seed_ids"], *ids, *dois]))
     seen = load_list(Path(out_dir) / "seen.json", "seen.json") if seen is None else seen
@@ -612,43 +565,31 @@ def preflight(profile, candidates, out_dir, limit=None, seen=None):
         if keys & used: reasons.append("seen_or_duplicate")
         if isinstance(candidate, dict) and (candidate.get("is_retracted") or candidate.get("metadata_conflict")):
             reasons.append("metadata_requires_review")
-        if reasons:
-            skipped.append({"candidate_id": candidate.get("id") if isinstance(candidate, dict) else None, "input_index": index, "reasons": reasons})
-        elif limit is not None and len(eligible) >= limit:
-            deferred.append(candidate.get("id"))
-        else:
-            eligible.append(candidate)
-            used.update(keys)
+        if reasons: skipped.append({"candidate_id": candidate.get("id") if isinstance(candidate, dict) else None, "input_index": index, "reasons": reasons})
+        elif limit is not None and len(eligible) >= limit: deferred.append(candidate.get("id"))
+        else: eligible.append(candidate); used.update(keys)
     return eligible, skipped, deferred
-
 
 def run_plan(profile, candidates, out_dir, model=DEFAULT_MODEL, limit=None, seen=None):
     items, skipped, deferred = preflight(profile, candidates, out_dir, limit, seen)
-    requests = []
-    for item in items:
-        card = public_candidate_card(item)
-        requests.append({"model": model, "state": {"data_scope": ALLOWED_SCOPE, "profile": remote_profile_context(profile), "candidate": remote_card(card)}, "questions": questions_for(profile, card)})
+    requests = [{"model": model, "state": {"data_scope": ALLOWED_SCOPE, "profile": remote_profile_context(profile), "candidate": remote_card(card)}, "questions": questions_for(profile, card)}
+                for card in (public_candidate_card(item) for item in items)]
     plan = {"schema_version": "paper-radar-jev-plan-v1", "network_calls": 0, "requests": requests, "skipped": skipped, "deferred": deferred}
     path = audit_path(out_dir, "send-plan")
     write_json(plan, path)
     return plan, path
 
-
 def load_run_jsonl(path):
     """Load streamed rank records; tolerate a truncated final line, reject mid-file corruption."""
-    raw_lines = [line for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
-    records = []
+    raw_lines, records = [line for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()], []
     for index, line in enumerate(raw_lines):
         is_last = index == len(raw_lines) - 1
-        try:
-            item = json.loads(line)
+        try: item = json.loads(line)
         except json.JSONDecodeError as error:
-            if is_last:
-                break
+            if is_last: break
             raise ValueError(f"JSONL 第 {index + 1} 行损坏：{path}") from error
         if not isinstance(item, dict) or not isinstance(item.get("candidate_id"), str):
-            if is_last:
-                break
+            if is_last: break
             raise ValueError(f"JSONL 第 {index + 1} 行结构无效：{path}")
         records.append(item)
     return records

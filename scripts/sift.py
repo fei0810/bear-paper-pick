@@ -66,8 +66,9 @@ def validate(selection, pool, profile, seeds, seen, packet=None):
     if not isinstance(maximum, int) or isinstance(maximum, bool) or maximum < 1:
         raise ValueError("selection_policy.max_per_seed 须为正整数")
     by_id = {p["id"]: p for p in pool}
+    version_group_of, _, _ = screening.in_pool_version_groups(pool)
     pushed = set().union(*(fetch.identity_keys(x) for x in seen))
-    used = set()
+    used, used_groups = set(), {}
     for pick in selection["picks"]:
         if not isinstance(pick, dict):
             errors.append("每项选题须为对象")
@@ -82,6 +83,12 @@ def validate(selection, pool, profile, seeds, seen, packet=None):
         if keys & pushed: errors.append(f"{paper_id}: 已推送")
         if keys & used: errors.append(f"{paper_id}: 本期重复论文或 DOI")
         used.update(keys)
+        if paper_id in version_group_of:
+            gid = version_group_of[paper_id]
+            if gid in used_groups and used_groups[gid] != paper_id:
+                errors.append(f"{paper_id}: 与本期已选 {used_groups[gid]} 属同一作品的不同版本（journal-article 与 proceedings-article 同属正式发表，不可同期重复选入）")
+            else:
+                used_groups[gid] = paper_id
         if layer not in LAYERS:
             errors.append(f"{paper_id}: 无效分层")
         else:

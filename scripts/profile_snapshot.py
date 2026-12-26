@@ -8,11 +8,7 @@ Usage:
 
 This file contains selection criteria, never API credentials or user source text.
 """
-import argparse
-import datetime as dt
-import json
-import re
-import sys
+import argparse, datetime as dt, json, re, sys
 from pathlib import Path
 
 SCHEMA_VERSION = "paper-radar-profile-v1"
@@ -20,77 +16,53 @@ AXIS_ID = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 LAYER_IDS = ("core", "adjacent", "cross_domain", "canonical")
 DEFAULT_LAYER_TARGETS = {"core": "2-4", "adjacent": "2-3", "cross_domain": "0-2", "canonical": "1-2"}
 
-
 def parse_axis(value):
-    if "=" not in value:
-        raise ValueError("画像轴须为 ID=说明，例如 method=Uses causal inference")
+    if "=" not in value: raise ValueError("画像轴须为 ID=说明，例如 method=Uses causal inference")
     axis_id, description = (part.strip() for part in value.split("=", 1))
-    if not AXIS_ID.fullmatch(axis_id):
-        raise ValueError(f"画像轴 ID 不合法：{axis_id}")
-    if not description:
-        raise ValueError(f"画像轴说明不能为空：{axis_id}")
+    if not AXIS_ID.fullmatch(axis_id): raise ValueError(f"画像轴 ID 不合法：{axis_id}")
+    if not description: raise ValueError(f"画像轴说明不能为空：{axis_id}")
     return {"id": axis_id, "description": description}
 
-
 def parse_layer_target(value):
-    if "=" not in value:
-        raise ValueError("分层配比须为 layer=min-max，例如 core=2-4")
+    if "=" not in value: raise ValueError("分层配比须为 layer=min-max，例如 core=2-4")
     layer, target = (part.strip() for part in value.split("=", 1))
     match = re.fullmatch(r"(\d+)-(\d+)", target)
     if layer not in LAYER_IDS or not match or int(match.group(1)) > int(match.group(2)):
         raise ValueError("分层配比须使用 core、adjacent、cross_domain、canonical 和非递减 min-max")
     return layer, target
 
-
 def validate_profile(profile):
-    if not isinstance(profile, dict):
-        raise ValueError("profile 必须为 JSON 对象")
+    if not isinstance(profile, dict): raise ValueError("profile 必须为 JSON 对象")
     required = ("schema_version", "line_name", "seed_ids", "positive_axes", "negative_axes", "logical_form", "layer_targets", "language")
     missing = [key for key in required if key not in profile]
-    if missing:
-        raise ValueError("profile 缺少字段：" + ", ".join(missing))
-    if profile["schema_version"] != SCHEMA_VERSION:
-        raise ValueError(f"不支持的 profile schema：{profile['schema_version']}")
-    if not isinstance(profile["line_name"], str) or not profile["line_name"].strip():
-        raise ValueError("line_name 必须为非空字符串")
-    if not isinstance(profile["seed_ids"], list) or not profile["seed_ids"] or not all(isinstance(seed, str) and seed.strip() for seed in profile["seed_ids"]):
+    if missing: raise ValueError("profile 缺少字段：" + ", ".join(missing))
+    if profile["schema_version"] != SCHEMA_VERSION: raise ValueError(f"不支持的 profile schema：{profile['schema_version']}")
+    if not isinstance(profile["line_name"], str) or not profile["line_name"].strip(): raise ValueError("line_name 必须为非空字符串")
+    if not isinstance(profile["seed_ids"], list) or not profile["seed_ids"] or not all(isinstance(s, str) and s.strip() for s in profile["seed_ids"]):
         raise ValueError("seed_ids 必须包含至少一个已确认种子 ID")
-    if not isinstance(profile["logical_form"], str) or not profile["logical_form"].strip():
-        raise ValueError("logical_form 必须为非空字符串")
-    if profile["language"] != "en":
-        raise ValueError("首发只支持 language=en 的英文摘要筛选")
+    if not isinstance(profile["logical_form"], str) or not profile["logical_form"].strip(): raise ValueError("logical_form 必须为非空字符串")
+    if profile["language"] != "en": raise ValueError("首发只支持 language=en 的英文摘要筛选")
     if not isinstance(profile["layer_targets"], dict) or set(profile["layer_targets"]) != set(LAYER_IDS):
         raise ValueError("layer_targets 必须完整包含四层")
-    for layer, target in profile["layer_targets"].items():
-        parse_layer_target(f"{layer}={target}")
-    if not isinstance(profile["positive_axes"], list) or not profile["positive_axes"]:
-        raise ValueError("positive_axes 至少需要一条明确轴")
+    for layer, target in profile["layer_targets"].items(): parse_layer_target(f"{layer}={target}")
+    if not isinstance(profile["positive_axes"], list) or not profile["positive_axes"]: raise ValueError("positive_axes 至少需要一条明确轴")
     seen = set()
     for key in ("positive_axes", "negative_axes"):
         axes = profile[key]
-        if not isinstance(axes, list):
-            raise ValueError(f"{key} 必须为数组")
+        if not isinstance(axes, list): raise ValueError(f"{key} 必须为数组")
         for axis in axes:
-            if not isinstance(axis, dict) or set(axis) != {"id", "description"}:
-                raise ValueError(f"{key} 中每条轴只允许 id 和 description")
-            if not isinstance(axis["id"], str) or not AXIS_ID.fullmatch(axis["id"]):
-                raise ValueError(f"{key} 存在不合法 id")
-            if not isinstance(axis["description"], str) or not axis["description"].strip():
-                raise ValueError(f"{key} 存在空说明")
-            if axis["id"] in seen:
-                raise ValueError(f"画像轴 ID 重复：{axis['id']}")
-            if axis["id"] in {"none", "no_negative_axis"}:
-                raise ValueError("画像轴 ID 使用了保留选项")
+            if not isinstance(axis, dict) or set(axis) != {"id", "description"}: raise ValueError(f"{key} 中每条轴只允许 id 和 description")
+            if not isinstance(axis["id"], str) or not AXIS_ID.fullmatch(axis["id"]): raise ValueError(f"{key} 存在不合法 id")
+            if not isinstance(axis["description"], str) or not axis["description"].strip(): raise ValueError(f"{key} 存在空说明")
+            if axis["id"] in seen: raise ValueError(f"画像轴 ID 重复：{axis['id']}")
+            if axis["id"] in {"none", "no_negative_axis"}: raise ValueError("画像轴 ID 使用了保留选项")
             seen.add(axis["id"])
     policy = profile.get("selection_policy")
     if policy is not None:
-        if not isinstance(policy, dict):
-            raise ValueError("selection_policy 必须为对象")
+        if not isinstance(policy, dict): raise ValueError("selection_policy 必须为对象")
         if policy.get("recent_since") is not None:
-            try:
-                dt.date.fromisoformat(str(policy["recent_since"]))
-            except ValueError:
-                raise ValueError("selection_policy.recent_since 须为 YYYY-MM-DD") from None
+            try: dt.date.fromisoformat(str(policy["recent_since"]))
+            except ValueError: raise ValueError("selection_policy.recent_since 须为 YYYY-MM-DD") from None
         if policy.get("max_per_seed") is not None:
             maximum = policy["max_per_seed"]
             if not isinstance(maximum, int) or isinstance(maximum, bool) or maximum < 1:

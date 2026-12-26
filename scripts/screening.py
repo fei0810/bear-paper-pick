@@ -32,6 +32,58 @@ def _expected_sentences(abstract):
     return [{"id": f"s{i + 1}", "text": s} for i, s in enumerate(jev_rank.split_sentences(str(abstract or "")))]
 
 
+FORMAL_TYPES = {"article", "journal-article", "proceedings-article", "book-chapter", "review"}
+
+
+def publication_role(item):
+    doi = fetch.doi_key(item.get("doi")) or ""
+    kind = str(item.get("type") or "").strip().lower()
+    if kind in {"preprint", "posted-content"} or doi.startswith(fetch.PREPRINT_DOI_PREFIXES):
+        return "preprint"
+    return "published" if kind in FORMAL_TYPES else (kind or "unknown")
+
+
+def in_pool_version_groups(pool):
+    if not pool: return {}, [], []
+    by_id = {p["id"]: p for p in pool if isinstance(p, dict) and p.get("id")}
+    by_doi = {}
+    for p in by_id.values():
+        if d := fetch.doi_key(p.get("doi")): by_doi.setdefault(d, []).append(p["id"])
+    parent = {pid: pid for pid in by_id}
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]; x = parent[x]
+        return x
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb: parent[max(ra, rb)] = min(ra, rb)
+    sources, external = {}, []
+    shared_target_doi = {}
+    for pid, item in by_id.items():
+        for lk in (item.get("version_links") or []):
+            if not isinstance(lk, dict): continue
+            tid, tdoi = lk.get("target_id"), fetch.doi_key(lk.get("doi"))
+            peers = ([tid] if tid in by_id else []) + [x for x in by_doi.get(tdoi, ()) if x != pid]
+            if peers:
+                for peer in dict.fromkeys(peers):
+                    if peer != pid:
+                        union(pid, peer)
+                        sources.setdefault(tuple(sorted((pid, peer))), set()).add(f"{lk.get('source')}:{lk.get('relation')}")
+            elif tdoi:
+                if lk.get("relation") in {"is-preprint-of", "published_doi"}:
+                    if tdoi in shared_target_doi and shared_target_doi[tdoi] != pid:
+                        union(pid, shared_target_doi[tdoi])
+                    else:
+                        shared_target_doi[tdoi] = pid
+                external.append((pid, lk.get("relation"), tdoi, lk.get("source")))
+    members = {}
+    for pid in by_id: members.setdefault(find(pid), []).append(pid)
+    groups = [(gid, sorted(mids, key=lambda i: (publication_role(by_id[i]) != "published", i)), sources)
+              for gid, mids in sorted(members.items()) if len(mids) > 1]
+    id_to_group = {pid: gid for gid, mids, _ in groups for pid in mids}
+    return id_to_group, groups, external
+
+
 def validate_packet(packet, pool, profile, *, selected_ids=None):
     schema = packet.get("schema_version") if isinstance(packet, dict) else None
     if schema not in {LEGACY_SCHEMA, SCHEMA}:
@@ -128,63 +180,42 @@ def validate_picks(selection, packet, pool, profile):
     picks = selection.get("picks", []) if isinstance(selection, dict) else []
     selected_ids = {p["id"] for p in picks if isinstance(p, dict) and isinstance(p.get("id"), str)}
     errors = validate_packet(packet, pool, profile, selected_ids=selected_ids)
-    if errors:
-        return errors
-    record_map = records(packet)
-    by_id = {p["id"]: p for p in pool}
+    if errors: return errors
+    record_map, by_id = records(packet), {p["id"]: p for p in pool}
     for pick in picks:
-        if not isinstance(pick, dict):
-            continue
+        if not isinstance(pick, dict): continue
         pid = pick.get("id")
         record = record_map.get(pid)
-        if record is not None and pid in by_id:
-            if (record.get("candidate_card") or {}).get("abstract_sentences") != _expected_sentences(by_id[pid].get("abstract")):
-                errors.append(f"{pid}: 摘要切句与当前候选不一致")
+        if record is not None and pid in by_id and (record.get("candidate_card") or {}).get("abstract_sentences") != _expected_sentences(by_id[pid].get("abstract")):
+            errors.append(f"{pid}: 摘要切句与当前候选不一致")
         issues = pick_issues(pick, packet, record_map=record_map)
         if issues and not (isinstance(pick.get("screening_note"), str) and pick["screening_note"].strip()):
             errors.append(f"{pid}: {'；'.join(issues)}；须填写 screening_note 说明采用依据")
     return errors
 
-
 def unassessed_count(packet, pool, *, seeds=None, seen=None):
-    if pool is None or packet.get("mode") != "jev":
-        return 0
+    if pool is None or packet.get("mode") != "jev": return 0
     run = packet.get("jev_run") or {}
     known = ({r.get("candidate_id") for r in run.get("records", []) if isinstance(r, dict)}
              | {s.get("candidate_id") for s in run.get("skipped", []) if isinstance(s, dict)}
              | set(run.get("deferred", [])))
-    excluded = set(seeds or ())
-    if not excluded:
-        excluded = set().union(*(fetch.identity_keys(x) for x in (run.get("profile") or {}).get("seed_ids", [])))
-    if seen:
-        excluded = excluded | set().union(*(fetch.identity_keys(x) for x in seen))
-    count = 0
-    for item in pool:
-        if not isinstance(item, dict) or item.get("id") in known or (fetch.identity_keys(item) & excluded):
-            continue
-        if item.get("is_retracted") or item.get("metadata_conflict") or jev_rank.eligibility(item):
-            continue
-        count += 1
-    return count
-
+    excluded = set(seeds or ()) or set().union(*(fetch.identity_keys(x) for x in (run.get("profile") or {}).get("seed_ids", [])))
+    if seen: excluded |= set().union(*(fetch.identity_keys(x) for x in seen))
+    return sum(1 for item in pool if isinstance(item, dict) and item.get("id") not in known
+               and not (fetch.identity_keys(item) & excluded) and not item.get("is_retracted")
+               and not item.get("metadata_conflict") and not jev_rank.eligibility(item))
 
 def summary(packet, pool=None, *, seeds=None, seen=None):
-    if packet["mode"] == "basic":
-        return "基础模式，未调用 Jev。原因：" + packet["reason"]
+    if packet["mode"] == "basic": return "基础模式，未调用 Jev。原因：" + packet["reason"]
     run = packet["jev_run"]
     good = sum(not r["problems"] for r in run["records"])
-    text = (f"Jev {run['configuration']['model_requested']}：有效评估 {good} 篇，"
-            f"异常响应 {len(run['records']) - good} 篇，跳过 {len(run.get('skipped', []))} 篇，"
-            f"超出调用上限暂缓 {len(run.get('deferred', []))} 篇。宿主 Agent 复核并决定最终采用。")
+    text = (f"Jev {run['configuration']['model_requested']}：有效评估 {good} 篇，异常响应 {len(run['records']) - good} 篇，"
+            f"跳过 {len(run.get('skipped', []))} 篇，超出调用上限暂缓 {len(run.get('deferred', []))} 篇。宿主 Agent 复核并决定最终采用。")
     extra = unassessed_count(packet, pool, seeds=seeds, seen=seen)
-    if extra:
-        text += f" 筛选后候选池新增 {extra} 篇未评估候选。"
-    return text
-
+    return text + (f" 筛选后候选池新增 {extra} 篇未评估候选。" if extra else "")
 
 def pick_evidence(pick, packet, *, record_map=None, pool_by_id=None):
-    if packet["mode"] == "basic":
-        return []
+    if packet["mode"] == "basic": return []
     record = (record_map if record_map is not None else records(packet)).get(pick["id"])
     result = []
     if record is None or record.get("problems"):
@@ -192,21 +223,30 @@ def pick_evidence(pick, packet, *, record_map=None, pool_by_id=None):
     else:
         answers = record["answers"]
         result.append(f"Jev 判断：{answers['layer']['choice']}；研究轴 {answers['match_axis']['choice']}；匹配分 {answers['fit']['score']}/3。")
-        sentence_id = answers["support_sentence"]["choice"]
-        source_abs = (pool_by_id[pick["id"]].get("abstract") if pool_by_id and pick["id"] in pool_by_id else record["candidate_card"].get("abstract"))
+        source_abs = pool_by_id[pick["id"]].get("abstract") if pool_by_id and pick["id"] in pool_by_id else record["candidate_card"].get("abstract")
         sentences = {s["id"]: s["text"] for s in _expected_sentences(source_abs)}
-        if sentence_id in sentences:
-            result.append("摘要依据（作者原文）：" + sentences[sentence_id])
-        if record["decision"]["flags"]:
-            result.append("复核信号：" + ", ".join(record["decision"]["flags"]))
-    if pick.get("screening_note"):
-        result.append("采用说明：" + pick["screening_note"])
+        if answers["support_sentence"]["choice"] in sentences:
+            result.append("摘要依据（作者原文）：" + sentences[answers["support_sentence"]["choice"]])
+        if record["decision"]["flags"]: result.append("复核信号：" + ", ".join(record["decision"]["flags"]))
+    if pick.get("screening_note"): result.append("采用说明：" + pick["screening_note"])
     return result
 
 
 def review_markdown(packet, pool=None, *, seeds=None, seen=None):
     text = ["# Bear Paper Pick 筛选审阅", "", summary(packet, pool=pool, seeds=seeds, seen=seen), "",
             "按下面的顺序审阅。最终选择仅填写候选 ID、层、理由和必要的复核说明；Jev 分数不代表论文质量。", ""]
+    if pool:
+        pool_map = {p["id"]: p for p in pool if isinstance(p, dict) and p.get("id")}
+        _, groups, external = in_pool_version_groups(pool)
+        if groups or external:
+            text.extend(["## 版本血统提示", ""])
+            for _, mids, sources in groups:
+                labels = [f"{mid}（{'正式发表' if publication_role(pool_map[mid]) == 'published' else '预印本/其他'}：{pool_map[mid].get('type') or 'unknown'}）" for mid in mids]
+                ev = sorted({tag for i in range(len(mids)) for j in range(i + 1, len(mids)) for tag in sources.get(tuple(sorted((mids[i], mids[j]))), ())})
+                text.append(f"- 同稿多版本：{' ↔ '.join(labels)}（依据 {', '.join(ev) or 'version_links'}；同一期不可同时选入）。")
+            for pid, rel, tdoi, src in external:
+                text.append(f"- 外部关联版本：{pid} → {rel} {tdoi}（来源 {src}，目标未在当前池）。")
+            text.append("")
     if packet["mode"] == "jev":
         record_map = records(packet)
         pool_by_id = {p["id"]: p for p in pool} if pool is not None else None

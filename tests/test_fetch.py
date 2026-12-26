@@ -292,6 +292,84 @@ class FetchRegressionTests(unittest.TestCase):
                 ])
             self.assertEqual(bad_rc, 1)
 
+    def test_enrich_verifies_s2_doi_enforces_native_english_tags_and_skips_epmc_for_cs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool_path = Path(directory) / "candidates.json"
+            cs_pool = [
+                {"id": "W_cs_arxiv", "doi": "10.48550/arXiv.2501.00001", "title": "CS Preprint", "type": "preprint",
+                 "topics": [{"domain": {"display_name": "Physical Sciences"}}], "abstract": "", "abstract_language": None},
+                {"id": "W_cs_neurips", "doi": "10.5555/neurips.2025.1", "title": "CS Proceedings", "type": "proceedings-article",
+                 "topics": [{"domain": {"display_name": "Physical Sciences"}}], "abstract": "Proceedings abstract.", "abstract_language": "en"},
+                {"id": "W_s2_unlabeled", "doi": "10.1145/999999", "title": "ACM Paper", "type": "proceedings-article",
+                 "topics": [{"domain": {"display_name": "Physical Sciences"}}], "abstract": "", "abstract_language": None},
+            ]
+            fetch.write_json(cs_pool, str(pool_path))
+            called_urls = []
+
+            def fake_cs_get(url, headers=None, **kw):
+                called_urls.append(url)
+                if "semanticscholar.org/graph/v1/paper/batch" in url:
+                    # Deliberately out-of-order + wrong DOI at index 0 + duplicate conflict check
+                    return [
+                        {"paperId": "wrong", "externalIds": {"DOI": "10.9999/other-paper"}, "abstract": "WRONG ABSTRACT MUST NOT TRANSPLANT."},
+                        {"paperId": "ok_acm", "externalIds": {"DOI": "10.1145/999999"}, "abstract": "English text from S2 without native language metadata."},
+                        {"paperId": "ok_ax", "externalIds": {"DOI": "10.48550/arXiv.2501.00001"}, "abstract": "ArXiv abstract from S2."},
+                    ]
+                if "api.crossref.org/works" in url:
+                    return {"message": {"items": [
+                        {"DOI": "10.48550/arxiv.2501.00001", "language": "en", "relation": {"is-preprint-of": [{"id": "10.5555/neurips.2025.1", "id-type": "doi"}]}},
+                        {"DOI": "10.1145/999999"},  # No language tag in Crossref
+                    ]}}
+                raise AssertionError(f"Unexpected non-CS upstream call: {url}")
+
+            with patch.object(fetch, "get", fake_cs_get):
+                self.run_main("enrich", str(pool_path))
+            self.assertFalse(any("europepmc" in u or "biorxiv" in u for u in called_urls))
+            enriched = {it["id"]: it for it in json.loads(pool_path.read_text(encoding="utf-8"))}
+            # Crossref provided native language='en' for W_cs_arxiv; S2 provided verified-DOI abstract
+            self.assertEqual(enriched["W_cs_arxiv"]["abstract"], "ArXiv abstract from S2.")
+            self.assertEqual(enriched["W_cs_arxiv"]["abstract_language"], "en")
+            # W_s2_unlabeled got S2 abstract (NOT wrong index-0 abstract!), but NO native 'en' tag -> stays None
+            self.assertEqual(enriched["W_s2_unlabeled"]["abstract"], "English text from S2 without native language metadata.")
+            self.assertIsNone(enriched["W_s2_unlabeled"]["abstract_language"])
+            # Bidirectional version_links between arXiv preprint and NeurIPS proceedings-article
+            self.assertEqual(enriched["W_cs_arxiv"]["version_links"][0]["target_id"], "W_cs_neurips")
+            self.assertEqual(enriched["W_cs_neurips"]["version_links"][0]["target_id"], "W_cs_arxiv")
+            self.assertEqual(enriched["W_cs_neurips"]["version_links"][0]["relation"], "has-preprint")
+
+    def test_enrich_biomed_epmc_native_eng_and_non_english_veto(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool_path = Path(directory) / "candidates.json"
+            biomed_pool = [
+                {"id": "W_bio_pre", "doi": "10.1101/2026.01.01.111", "title": "BioRxiv Preprint", "type": "preprint", "abstract": "", "abstract_language": None},
+                {"id": "W_french", "doi": "10.1016/j.annonc.2026.02", "title": "Bilingual Oncology Paper", "type": "journal-article",
+                 "abstract": "Short English summary followed by French text.", "abstract_language": None},
+            ]
+            fetch.write_json(biomed_pool, str(pool_path))
+
+            def fake_bio_get(url, headers=None, **kw):
+                if "semanticscholar.org" in url:
+                    return []
+                if "api.crossref.org" in url:
+                    return {"message": {"items": [{"DOI": "10.1016/j.annonc.2026.02", "language": "en"}]}}
+                if "api.biorxiv.org" in url:
+                    return {"collection": [{"published_doi": "10.1038/s41591-026-9999-z"}]}
+                if "europepmc" in url:
+                    return {"resultList": {"result": [
+                        {"doi": "10.1101/2026.01.01.111", "language": "eng", "abstractText": "<p>Abstract: Native EPMC English abstract.</p>"},
+                        {"doi": "10.1016/j.annonc.2026.02", "language": "fre", "abstractText": "Resume en francais."},
+                    ]}}
+                raise AssertionError(url)
+
+            with patch.object(fetch, "get", fake_bio_get):
+                self.run_main("enrich", str(pool_path))
+            enriched = {it["id"]: it for it in json.loads(pool_path.read_text(encoding="utf-8"))}
+            self.assertEqual(enriched["W_bio_pre"]["abstract"], "Native EPMC English abstract.")
+            self.assertEqual(enriched["W_bio_pre"]["abstract_language"], "en")
+            self.assertEqual(enriched["W_bio_pre"]["version_links"][0]["doi"], "10.1038/s41591-026-9999-z")
+            # EPMC 'fre' vetoes stamping abstract_language='en'
+            self.assertIsNone(enriched["W_french"]["abstract_language"])
+
 
 if __name__ == "__main__":
     unittest.main()
