@@ -1,5 +1,13 @@
 # 变更记录
 
+## 未发布：阶段 B 单阶段载荷瘦身、稳健连接池与权威补全
+
+经跨三条研究线 20 篇跨层样本实网对比验证后，将默认 Jev 问题集切换为单阶段 6 题 `paper-radar-jev-v2`：保留 `layer` 的全部 6 个选项（含 `canonical`），移除全仓未消费的 `analogy_status` 与 `transfer_boundary`，并从远程候选卡片中移除重复的 `abstract_sentences`（同步更新 `support_sentence` 指令指向选项分句，本地审计记录继续保留确定性切句），实测输入 token 降至 `0.7572×`、输出 token 降至 `0.7240×`。`jev_rank.py` 与 `screening.py` 完整保留 `questions_for_v1` 与 `REMOTE_CARD_FIELDS_V1` 校验分支，历史 `paper-radar-jev-v1` 筛选包无需重跑即可通过校验。
+
+将 `JevClient` 传输层升级为基于 `queue.LifoQueue` 的线程安全 `http.client.HTTPSConnection` Keep-Alive 连接池（并发上限 `C<=4`，上下文与收尾 `try...finally` 显式关闭全部连接杜绝 SSL 套接字泄漏）：对闲置连接断开自动换新连接透明重发；遇 `HTTP 429/529/5xx` 严格遵守 `Retry-After` 退避并将活跃并发动态降级至串行 `C=1`；并发提交前通过线程安全配额门禁原子预留 `--limit` 请求额度（`sift.py screen` 默认保持 40，显式上限放宽至 1000）及可选 `--max-input-tokens` 预算。
+
+新增显式子命令 `fetch.py enrich`：仅对缺摘要、缺原生英语标签的候选及预印本按需查询 Semantic Scholar `POST /graph/v1/paper/batch`（逐条严格核对返回的 `externalIds.DOI` 与请求 DOI 一致，拒绝盲目按序配对与冲突摘要）、Crossref `relation` 与生物医学条件下的 Europe PMC 退避查询。严格只接受上游原生英语标签（OpenAlex `en`、Europe PMC `eng`、Crossref `en`，任一源标明非英语即否决，不引入本地停用词猜测器）。自动识别官方 `is-preprint-of`、`has-preprint` 与 `published_doi` 双向写入候选 `version_links`，在 `review.md` 顶部聚合提示，并在 `sift.py validate` 拦截同一期同时选入同一作品的多个版本（将 `proceedings-article` 与 `journal-article` 同列正式发表）。
+
 ## 未发布：阶段 A 基础设施与契约修复
 
 新增 `bear-sift-screening-v2` 与 `bear-sift-delivery-v2` 契约，解耦整池 `pool_hash` 对 `fetch.py verify` 核验时间戳和无关候选新增的误锁死，同时保留 `bear-sift-screening-v1`、`bear-sift-delivery-v1` 与 `paper-radar-delivery-v1` 的完整兼容校验。`validate_picks` 仍强制核查入选条目的远程输入指纹、完整答案契约、重算排序与摘要引句一致性，并在摘要与 `digest.md` 中透明报告筛选后新增的未评估候选数。Jev 8 题问题集（`paper-radar-jev-v1`）、默认 `review` 模式与默认 `--limit 40` 保持不变。

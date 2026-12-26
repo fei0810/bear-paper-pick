@@ -1,6 +1,6 @@
 # 当前开发状态
 
-更新时间：2026 年 9 月 29 日。版本：1.9.0.dev1。状态：首个 GitHub 开发版本已公开，稳定版验收尚未完成。本文件是 Claude Code 和其他 Agent 接手的当前入口。
+更新时间：2026 年 12 月 26 日。版本：1.9.0.dev1。状态：首个 GitHub 开发版本已公开，阶段 A 与阶段 B 核心工程升级已完成离线回归与门禁验证，跨 Agent 稳定版验收尚未完成。本文件是 Claude Code 和其他 Agent 接手的当前入口。
 
 ## 已确认决定
 
@@ -38,9 +38,11 @@ Jev 是核心卖点，主流程使用 review；shadow 保留为比较工具。�
 
 ## 已实现的主流程
 
-`fetch.py` 取数和验证元数据，支持多 ID 与 `--from-file` 批量核对公开书目、OpenAlex `per-page=200`、首跳 `select=id,referenced_works` 以及 `S2_API_KEY` 别名回退，并在上游失败或跳过时写出 `status="failed"` / `"skipped"` 战报。`profile_snapshot.py` 维护结构化研究画像并支持 `--recent-since` 与 `--max-per-seed`。`sift.py screen` 在运行前自动写出 `send-plan-*.json`，将固定规则预排的候选交给 Jev（流式追加 `rank-run-*.jsonl`，收尾单次原子写出 `rank-run-*.json`），默认最多 40 篇，单次上限 200 篇。筛选结果生成 `screening.json`（`bear-sift-screening-v2`）和 `review.md`。每个研究线目录复用缓存，预算之外的候选明确列为 deferred。
+`fetch.py` 取数、按需权威补全（`enrich`）和核验元数据（`verify`）：支持多 ID 与 `--from-file` 批量核对公开书目、OpenAlex `per-page=200`、首跳 `select=id,referenced_works` 以及 `S2_API_KEY` 别名回退，并在上游失败或跳过时写出 `status="failed"` / `"skipped"` 战报。`fetch.py enrich` 仅对缺摘要、缺原生英语标签的候选及预印本按需请求 Semantic Scholar `paper/batch`（逐条核对返回的 `externalIds.DOI` 防止错配）、Crossref `relation` 与生物医学条件下的 Europe PMC 退避查询，严格只采信上游原生英语标签（OpenAlex `en`、Europe PMC `eng`、Crossref `en`，任一源标明非英语即否决），并将官方 `is-preprint-of`、`has-preprint`、`published_doi` 写入候选 `version_links`。`profile_snapshot.py` 维护结构化研究画像并支持 `--recent-since` 与 `--max-per-seed`。
 
-`screening.py` 校验本期画像、候选远程输入指纹、typed answers、引句一致性与排序记录，要求选题中的分歧说明；新格式按入选条目校验，避免 `verify` 写入核验元数据或池内新增未评估候选触发整池重筛，同时保留旧 `bear-sift-screening-v1` 校验路径。`sift.py validate/render/deliver/register` 使用同一筛选记录；`deliver` 串联入选条目核验、校验与渲染，digest 显式标注上游失败通道与筛选后新增未评估候选，回执 `bear-sift-delivery-v2` 绑定入选书目快照并兼容旧 `bear-sift-delivery-v1` 与 `paper-radar-delivery-v1`。这是一致性和可追溯性检查，不是 API 来源的密码学证明或科学结论验证。
+`sift.py screen` 在运行前自动写出 `send-plan-*.json`，将固定规则预排的候选交给 Jev（单阶段 6 题 `paper-radar-jev-v2`，保留 `canonical` 等全部 6 个分层选项，移除远程候选卡片中的重复切句数组而保留本地确定性切句），通过基于 `queue.LifoQueue` 的线程安全 `HTTPSConnection` 池受控并发请求（`C<=4`，闲置断连自动换新连接重发，遇 `HTTP 429/529/5xx` 严格遵守 `Retry-After` 退避并动态降级至 `C=1`，收尾显式关闭连接），并发分发前原子预留 `--limit` 请求配额（默认 40，上限 1000）及可选 `--max-input-tokens` 预算；运行期流式追加 `rank-run-*.jsonl`，收尾单次原子写出 `rank-run-*.json`。筛选结果生成 `screening.json`（`bear-sift-screening-v2`）和 `review.md`（聚合展示官方版本血统提示）。每个研究线目录复用缓存，预算之外的候选明确列为 deferred。
+
+`screening.py` 校验本期画像、候选远程输入指纹、typed answers、引句一致性与排序记录，要求选题中的分歧说明；新格式按入选条目校验，避免 `verify` 写入核验元数据或池内新增未评估候选触发整池重筛，同时保留旧 `bear-sift-screening-v1` 与 `paper-radar-jev-v1` 问题集兼容校验路径。`sift.py validate/render/deliver/register` 使用同一筛选记录；`validate` 阻止同一期同时选入同一作品的多个版本（将计算机正式会议论文 `proceedings-article` 与期刊论文 `journal-article` 同列正式发表）；`deliver` 串联入选条目核验、校验与渲染，digest 显式标注上游失败通道与筛选后新增未评估候选，回执 `bear-sift-delivery-v2` 绑定入选书目快照并兼容旧 `bear-sift-delivery-v1` 与 `paper-radar-delivery-v1`。这是一致性和可追溯性检查，不是 API 来源的密码学证明或科学结论验证。
 
 网络失败保存已完成请求和失败记录，主工作流不自动降级。修复后在新的输出目录重跑，相同输入复用缓存；若用户选择基础模式，记录原因。
 
@@ -48,7 +50,7 @@ Jev 是核心卖点，主流程使用 review；shadow 保留为比较工具。�
 
 来源为 Paper Radar 1.8.0 本地交付版本，原目录和历史证据保留在维护者研究项目中。当前脚本入口由 `radar.py` 改为 `sift.py`；新交付要求提供 `--screening`。以前的已推状态、候选池和画像无需迁移，既有数据目录可保留旧名字。
 
-`paper-radar-profile-v1`、`paper-radar-fetch-run-v1`、`paper-radar-jev-v1` 及已有 Jev 审计 schema 保持不变，避免无意义地失效缓存或重写历史。已有筛选包 `bear-sift-screening-v1` 和交付 `bear-sift-delivery-v1` 继续沿用；register 仍可读旧 `paper-radar-delivery-v1` 回执。名称统一只改变展示、Skill 标识、安装包根目录和新线默认位置，不重写这些格式标识。`sift.py` 继续作为脚本入口。
+`paper-radar-profile-v1`、`paper-radar-fetch-run-v1` 及 `paper-radar-jev-rank-run-v3` 审计 schema 保持不变。默认问题集升级为单阶段 6 题 `paper-radar-jev-v2`，同时保留 `questions_for_v1` 与 `REMOTE_CARD_FIELDS_V1` 分支，使历史 `paper-radar-jev-v1` 筛选包继续无损通过校验。已有筛选包 `bear-sift-screening-v1` 和交付 `bear-sift-delivery-v1` 继续沿用；register 仍可读旧 `paper-radar-delivery-v1` 回执。名称统一只改变展示、Skill 标识、安装包根目录和新线默认位置，不重写历史格式标识。`sift.py` 继续作为脚本入口，不新建第二个顶层总控 CLI。
 
 配置入口统一为 `BEAR_PAPER_PICK_ENV_FILE`，旧 `BEAR_SIFT_ENV_FILE` 保留为回退。配置文件路径的顺序为显式 `--env-file`、新环境变量、旧环境变量、安装目录 `.env`；配置字段以进程环境变量优先。取数、外发预览和 Jev 执行复用同一解析函数。已有研究线保留原路径，新线默认目录为 `bear-paper-pick-data`。
 
@@ -71,6 +73,8 @@ Jev 是核心卖点，主流程使用 review；shadow 保留为比较工具。�
 首次公开代码提交为 `23d222f`。GitHub 已识别 Apache License 2.0；该提交的 [GitHub Actions](https://github.com/fei0810/bear-paper-pick/actions/runs/36537965173) 已通过 Linux、macOS 与 Python 3.12、3.14 的四种组合。后续文档交接提交的状态可从仓库 Actions 查看。仓库公开及 CI 通过均不替代上述未执行的验收。
 
 继承版本曾在 macOS 上完成 46 项离线测试及两条公开研究线的真实取数和 Jev 调用。24 篇主样本与宿主 Agent 预先标签一致 20 篇，规则基线与 Jev 的可纳入 top 5 打平。这些历史结果属于旧版本，且参考标签不是研究者独立盲标，不能视为新工作流或质量优势的验收。
+
+2026 年 12 月 25 日至 26 日，完成阶段 A（入选条目证据解耦、JSONL 流式落盘、失败通道显式渲染、批量 `work`/`deliver`）与阶段 B（单阶段 6 题 `paper-radar-jev-v2`、`LifoQueue` Keep-Alive 受控并发池、按需权威补全 `fetch.py enrich` 与官方版本血统防重选）。本机离线回归扩展至 79 项全部通过，40 个公开文件白名单、文档链接、凭据扫描及 `scripts/*.py` 代码规模门禁（2,785 行，`<= 2,800` 行）全部通过，历史 4 份 `paper-radar-jev-v1` 实盘筛选包复核零错误。在切换默认题集前，跨三条研究线（科学智能体、单细胞基础模型、多癌种早筛）冻结覆盖经典回溯、跨域、核心、相邻与排除项的 20 篇样本执行实网 `jev-1.13.0` 对比：0 契约错误，实际输入 token 比为 `0.7572×`（41,123 / 54,309）、输出 token 比为 `0.7240×`（5,627 / 7,772），`priority` Pearson $r=0.9964$、Spearman $\rho=0.9959$，`evidence_readiness` 20/20、`match_axis` 19/20、`layer` 18/20，零篇可用候选滑入 `exclude` 或 `insufficient`。在 334 篇候选池隔离副本上执行实网 `fetch.py enrich`，补回 5 篇权威摘要，在严格仅认上游原生英语标签策略下净增 3 篇合格英文输入（305 增至 308 篇），并零误报识别池内全部 3 组官方预印本与正式发表配对及 1 条池外正式发表线索。上述记录属于开发期离线回归与定点在线门禁核验，仍不替代其他 Agent 在干净环境中的新用户行为验收。
 
 ## 下一步
 

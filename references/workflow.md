@@ -20,6 +20,8 @@ python3 scripts/fetch.py cites W4392168151 --since 2026-07-01 --to 2026-09-29 --
   --save "$LINE/candidates.json" --raw-dir "$LINE/runs/raw" --report "$LINE/runs/core.json"
 python3 scripts/fetch.py search '"single-cell" AND "foundation model"' --since 2026-07-01 --to 2026-09-29 --limit 50 \
   --save "$LINE/candidates.json" --raw-dir "$LINE/runs/raw" --report "$LINE/runs/adjacent.json"
+# 可选：对缺摘要/缺原生英语标签的条目及预印本按需补查 S2 Batch、Crossref relation 与生物医学 Europe PMC。
+python3 scripts/fetch.py enrich "$LINE/candidates.json" --raw-dir "$LINE/runs/raw" --report "$LINE/runs/enrich.json"
 ```
 
 日期只是可运行示例，每期使用实际窗口。跨域检索词来自画像的逻辑形，不硬加 LLM 等与领域无关的限定词。refs 最多解析 100 篇并按共引规则入池；canon 目前每个种子最多采样 100 篇施引文献，属于采样正典线索，不承诺完整引文网络。
@@ -37,7 +39,7 @@ REVIEW="$LINE/review/2026-W40-r1"
 python3 scripts/sift.py screen --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" --out "$REVIEW" --limit 40
 ```
 
-读取 `review.md`：Jev 决定默认审阅顺序，提供分层、命中研究轴、摘要句和复核信号。`screening.json` 保存完整本地审计并绑定候选与画像。宿主 Agent 按结果选题，并对改变分层、排除项、异常回答或未经评估的采用填写具体 `screening_note`；不得用“人工确认”这种空话代替证据。
+读取 `review.md`：若候选池包含官方版本关联（`is-preprint-of`、`has-preprint`、`published_doi`），顶部先聚合列出版本血统提示（`journal-article` 与 `proceedings-article` 同列正式发表，同一期不可同时选入同一作品的多个版本）；随后按 Jev 默认审阅顺序展示分层、命中研究轴、摘要句和复核信号。`screening.json` 保存完整本地审计并绑定候选与画像。`sift.py screen` 默认 `--limit 40`（可显式调高至 1000 或附加 `--max-input-tokens`），默认并发 `--concurrency 4`（遇 `429/529/5xx` 按 `Retry-After` 退避并自动降级至串行 `C=1`）。宿主 Agent 按结果选题，并对改变分层、排除项、异常回答或未经评估的采用填写具体 `screening_note`；不得用“人工确认”这种空话代替证据。
 
 screen 固定使用 review，即使旧 `.env` 仍为 shadow；直接调用 jev_rank.py 的对照实验可保留 shadow。缺 key 或 API 失败会报错，不会自动变成基础模式。若用户选择基础模式，用独立输出目录执行：
 
