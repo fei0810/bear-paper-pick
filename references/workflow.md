@@ -41,11 +41,11 @@ python3 scripts/sift.py status --pool "$LINE/candidates.json" --profile "$LINE/p
 
 ```bash
 REVIEW="$LINE/review/2026-W40-r1"
-python3 scripts/sift.py screen --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" --out "$REVIEW" --limit 40
-# 持续周更若只需评估往期尚未评估过的新入池候选，可追加 --fresh
+python3 scripts/sift.py screen --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" --out "$REVIEW"
+# 默认 --limit 300 覆盖常规完整候选池（缓存命中不占配额）；持续周更仅评新候选与变更项可追加 --fresh
 ```
 
-读取 `review.md`：顶部依次展示近期历史赞踩反馈参考（如有）与官方版本血统提示（`journal-article` 与 `proceedings-article` 同列正式发表，同一期不可同时选入同一作品的多个版本）；每篇候选均附带 `刊名｜发表日期｜文献类型｜发现通道｜施引种子` 书目行与 Jev 分层、命中研究轴、摘要句和复核信号；底部 `skipped` 与 `deferred` 均列出具体标题、刊名与 DOI 以便核查是否需要 `enrich` 或手工查证。`screening.json` 保存完整本地审计并绑定候选与画像。`sift.py screen` 默认 `--limit 40`（可显式调高至 1000 或附加 `--max-input-tokens`），默认并发 `--concurrency 4`（遇 `429/529/5xx` 按 `Retry-After` 退避并自动降级至串行 `C=1`）。宿主 Agent 按结果选题，并对改变分层、排除项、异常回答或未经评估的采用填写具体 `screening_note`；不得用“人工确认”这种空话代替证据。
+读取 `review.md`：顶部依次展示按日期排序的近期历史赞踩反馈参考（如有）、往期已读预印本正式发表提醒、防跨域与经典被核心层压沉的各层高分速览，以及官方版本血统提示（`journal-article` 与 `proceedings-article` 同列正式发表，同一期不可同时选入同一作品的多个版本）；每篇候选均附带 `刊名｜发表日期｜文献类型｜发现通道｜施引种子` 书目行与 Jev 分层、命中研究轴、摘要句和复核信号；底部 `skipped` 与 `deferred` 均列出具体标题、刊名与 DOI 以便核查是否需要 `enrich` 或手工查证。`screening.json` 保存完整本地审计并绑定候选与画像。`sift.py screen` 默认 `--limit 300`（上限 1000，缓存命中不占配额，亦可附加 `--max-input-tokens`），默认并发 `--concurrency 4`（遇 `429/529/5xx` 按 `Retry-After` 退避并自动降级至串行 `C=1`）。宿主 Agent 按结果选题，并对改变分层、排除项、异常回答或未经评估的采用填写具体 `screening_note`；不得用“人工确认”这种空话代替证据。
 
 screen 固定使用 review，即使旧 `.env` 仍为 shadow；直接调用 jev_rank.py 的对照实验可保留 shadow。缺 key 或 API 失败会报错，不会自动变成基础模式。若用户选择基础模式，用独立输出目录执行：
 
@@ -81,13 +81,13 @@ python3 scripts/sift.py screen --pool "$LINE/candidates.json" --profile "$LINE/p
 ## 书目核验、校验、渲染、登记
 
 ```bash
-# 推荐：deliver 串联未核验入选条目的 Crossref verify、重新加载候选池、validate 与 render。
+# 推荐：deliver 串联未核验入选条目的 Crossref/DataCite verify、重新加载候选池、validate 与 render（可选附加 --audit-claims 运行轻量出口反夸大探针）。
 # 若已核验或需离线渲染，追加 --skip-verify；若 verify 跨年改变了某入选条目年份，需使用新 REVIEW 目录重筛。
 python3 scripts/sift.py deliver --screening "$REVIEW/screening.json" --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" \
-  --selection "$LINE/selection.json" --out "$LINE/digest/2026-W40" --raw-dir "$LINE/runs/verification" \
+  --selection "$LINE/selection.json" --out "$LINE/digest/2026-W40" --raw-dir "$LINE/runs/verification" --audit-claims \
   --channel-report core="$LINE/runs/core.json" --channel-report adjacent="$LINE/runs/adjacent.json" \
   --channel-skip 'cross_domain=本期未找到可核验同构候选' --channel-skip 'canonical=本期未刷新经典通道'
-# 检查 digest.md、references.bib 和来源链接并交付后登记。
+# 检查 digest.md、references.bib（及 claim-audit.json）和来源链接并交付后登记。
 python3 scripts/sift.py register --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" --receipt "$LINE/digest/2026-W40/receipt.json"
 ```
 
@@ -109,4 +109,4 @@ seen 是推送状态的唯一来源，候选池可以保留已推条目作为历
 
 出现上游错误时保留原始日志并报告通道失败；不要把无结果与失败混成同一状态。不能从摘要推断精确实验事实，不能以同 DOI 之外的相似标题自动合并版本。S2 无 key 时明确跳过。Jev 缺 key 或失败时修复重试，或者按用户选择使用显式基础模式，不把未评估写成通过。
 
-verify 使用 Crossref 按 DOI 核验。仅有月份的刊期不会被补成每月第一天；存在完整在线日期时优先采用并记录来源，原日期保留。题名或 DOI 冲突会隔离条目，Jev 与最终选题均拒收。Crossref 无记录不等于论文不存在，可另查 DataCite、出版方或预印本页；不得把失败写成已核验。
+`verify` 按 DOI 优先通过 Crossref 核验，Crossref 返回 404 时自动回退 DataCite（含 arXiv `10.48550/` 与 Zenodo `10.5281/`，优先提取 `Submitted`/`Published`/`Issued` 日期而非元数据创建日）。仅有月份的刊期不会被补成每月第一天；存在完整在线日期时优先采用并按核验源记录来源，原日期保留。题名或 DOI 冲突会隔离条目，Jev 与最终选题均拒收。上游均无记录不等于论文不存在，可另查出版方或预印本页；不得把失败写成已核验。

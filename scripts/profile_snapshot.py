@@ -11,6 +11,8 @@ This file contains selection criteria, never API credentials or user source text
 import argparse, datetime as dt, json, re, sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 SCHEMA_VERSION = "paper-radar-profile-v1"
 AXIS_ID = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 LAYER_IDS = ("core", "adjacent", "cross_domain", "canonical")

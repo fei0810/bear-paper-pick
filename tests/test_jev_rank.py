@@ -423,6 +423,36 @@ class JevRankTests(unittest.TestCase):
         self.assertFalse(meta["model_echoed"])
         self.assertEqual(captured["headers"].get("X-goog-api-key"), "k")
 
+    def test_legacy_jev_model_in_dotenv_is_rejected_when_switching_to_non_typesafe_provider(self):
+        with tempfile.TemporaryDirectory() as directory:
+            env_file = Path(directory) / ".env"
+            env_file.write_text("TYPESAFE_API_KEY=ts-key\nJEV_MODEL=jev-1.13.0\n", encoding="utf-8")
+            with patch.dict(os.environ, {"JEV_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "or-key"}, clear=True):
+                with self.assertRaisesRegex(jev_rank.ConfigError, "不能搭配裸 TypeSafe 模型"):
+                    jev_rank.load_config(env_file)
+                with self.assertRaisesRegex(jev_rank.ConfigError, "不能搭配裸 TypeSafe 模型"):
+                    jev_rank.resolve_provider_defaults(env_file)
+            with patch.dict(os.environ, {"JEV_PROVIDER": "openrouter", "OPENROUTER_API_KEY": "or-key", "JEV_MODEL": "liquid/d1.3-ultra"}, clear=True):
+                cfg = jev_rank.load_config(env_file)
+                self.assertEqual(cfg["provider"], "openrouter")
+                self.assertEqual(cfg["model"], "liquid/d1.3-ultra")
+
+    def test_all_cli_entrypoints_work_under_python_isolated_mode(self):
+        import subprocess
+        scripts_dir = Path(__file__).resolve().parents[1] / "scripts"
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = Path(tmp) / "p.json"
+            for args in (
+                [str(scripts_dir / "profile_snapshot.py"), "create", "--line", "iso", "--seed", "W1", "--axis", "m=test", "--logical-form", "lf", "--out", str(prof)],
+                [str(scripts_dir / "profile_snapshot.py"), "update", str(prof), "--recent-since", "2026-10-01"],
+                [str(scripts_dir / "check_repository.py")],
+                [str(scripts_dir / "sift.py"), "--help"],
+                [str(scripts_dir / "fetch.py"), "--help"],
+                [str(scripts_dir / "jev_rank.py"), "--help"],
+            ):
+                res = subprocess.run([sys.executable, "-I", *args], capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, msg=f"{args}: {res.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

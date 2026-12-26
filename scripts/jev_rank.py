@@ -96,6 +96,17 @@ def _choose_provider(choose):
     return "typesafe"
 
 
+def _validate_provider_model(provider, model):
+    low = str(model or "").strip().lower()
+    if provider != "typesafe" and low.startswith("jev-"):
+        raise ConfigError(
+            f"JEV_PROVIDER={provider} 不能搭配裸 TypeSafe 模型 JEV_MODEL={model}；"
+            f"请清空配置文件中的 JEV_MODEL（默认使用 {PROVIDER_SPECS[provider][2]}）或显式指定该路由支持的模型"
+        )
+    if provider == "typesafe" and low.startswith(("liquid/", "gemini-decision-", "d1-")):
+        raise ConfigError(f"JEV_PROVIDER=typesafe 与 JEV_MODEL={model} 不匹配；请显式设置对应的 JEV_PROVIDER")
+
+
 def resolve_provider_defaults(env_file=None, environ=None):
     environ = os.environ if environ is None else environ
     vals = read_dotenv(resolve_env_file(env_file, environ))
@@ -103,6 +114,7 @@ def resolve_provider_defaults(env_file=None, environ=None):
     prov = _choose_provider(choose)
     url, key_env, default_model, _ = PROVIDER_SPECS[prov]
     model = choose("JEV_MODEL", default_model).strip() or default_model
+    _validate_provider_model(prov, model)
     raw_mc = choose("JEV_MIN_CONFIDENCE").strip()
     return prov, url, key_env, model, (float(raw_mc) if raw_mc else None)
 
@@ -139,6 +151,7 @@ def load_config(env_file=None, environ=None):
     if mode not in {"shadow", "review"}: raise ConfigError("JEV_MODE 目前只允许 shadow 或 review；apply 需待独立校准后开放")
     if scope != ALLOWED_SCOPE: raise ConfigError("首发只允许 JEV_EXTERNAL_SEND_SCOPE=public_metadata_and_english_abstract_only")
     if not model: raise ConfigError("JEV_MODEL 不能为空")
+    _validate_provider_model(provider, model)
     raw_confidence, min_confidence = choose("JEV_MIN_CONFIDENCE").strip(), None
     if raw_confidence:
         try: min_confidence = float(raw_confidence)
@@ -266,6 +279,7 @@ class JevClient:
                    if self.provider == "gemini" else {"Authorization": f"Bearer {self.config['api_key']}", "Accept": "application/json"})
         if data is not None: headers["Content-Type"] = "application/json"
         req_path = path if self.provider == "typesafe" else ""
+        api_label = "TypeSafe API" if self.provider == "typesafe" else f"{self.provider} Decision API"
         attempts, started = 0, time.monotonic()
         while True:
             slot_held = False
@@ -282,7 +296,7 @@ class JevClient:
                 if 200 <= status < 300:
                     try: payload = json.loads(raw.decode("utf-8"))
                     except (UnicodeDecodeError, json.JSONDecodeError) as error:
-                        raise ApiError(None, "TypeSafe API 的响应无法解析") from error
+                        raise ApiError(None, f"{api_label} 的响应无法解析") from error
                     return payload, {"attempts": attempts + 1, "latency_ms": round((time.monotonic() - started) * 1000), "connection_reused": reused}
                 http_failure = (status, retry_after)
             except urllib.error.HTTPError as error:
@@ -290,12 +304,12 @@ class JevClient:
             except (socket.timeout, TimeoutError, urllib.error.URLError, ConnectionError, ssl.SSLError, http.client.HTTPException) as error:
                 attempts += 1
                 if attempts > self.retries:
-                    raise ApiError(None, "TypeSafe API 在有限重试后仍无法连接或超时") from error
+                    raise ApiError(None, f"{api_label} 在有限重试后仍无法连接或超时") from error
                 slot_held = False
                 self._release_and_backoff(_retry_delay(attempts), degrade=False)
                 continue
             except (json.JSONDecodeError, OSError) as error:
-                raise ApiError(None, "TypeSafe API 的响应无法解析") from error
+                raise ApiError(None, f"{api_label} 的响应无法解析") from error
             finally:
                 if slot_held and http_failure is None:
                     self._release_slot()
@@ -304,7 +318,7 @@ class JevClient:
             if status not in RETRYABLE_STATUS or attempts > self.retries:
                 if slot_held:
                     self._release_slot(degrade=(status in RETRYABLE_STATUS))
-                raise ApiError(status, f"TypeSafe API 返回 HTTP {status}")
+                raise ApiError(status, f"{api_label} 返回 HTTP {status}")
             slot_held = False
             self._release_and_backoff(_retry_delay(attempts, retry_after), degrade=True)
 
