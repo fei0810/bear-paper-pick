@@ -4,7 +4,7 @@
 
 Bear Paper Pick 是一个面向研究者的 Agent Skill。给出少量种子论文和研究目标，它组织公开文献检索，用 Jev 判断研究方向匹配、相邻启发与跨域迁移线索，再由宿主 Agent 结合证据完成选题。输出包括阅读清单、BibTeX、Jev 摘要依据、采用说明和可追溯的已推记录。
 
-当前版本为 **1.9.0.dev1**，是首个公开开发版本，由 Paper Radar 1.8.0 演进。展示名为 **Bear Paper Pick**，仓库与 Skill 调用标识为 `bear-paper-pick`。源码在 [fei0810/bear-paper-pick](https://github.com/fei0810/bear-paper-pick) 持续开发；Claude Code 和其他 Agent 的新用户验收留待下一阶段，当前尚未承诺稳定版可用性。
+当前版本为 **1.9.0**，是首个流程稳定版（由 Paper Radar 1.8.0 与公开开发预览 `1.9.0.dev1` 演进）。展示名为 **Bear Paper Pick**，仓库与 Skill 调用标识为 `bear-paper-pick`。源码在 [fei0810/bear-paper-pick](https://github.com/fei0810/bear-paper-pick) 持续维护；本版已完成 86 项离线回归、可复现打包与 Claude Code CLI 洁净运行包双期闭环实测，尚未实测的其他宿主与长期留存指标见 [新用户验收](docs/ACCEPTANCE.md) 与 [开发状态](docs/DEVELOPMENT.md)。
 
 ## Jev 怎样参与推荐
 

@@ -1,6 +1,8 @@
 # 变更记录
 
-## 未发布：1.9.0 发布前契约收口与跨期缓存备选修正
+## 1.9.0（2026-12-26），首个流程稳定版
+
+### 发布前契约收口与跨期缓存备选修正
 
 按三路独立产品与代码审查结论完成发布前契约收口：修复 `sift.py render` 将 DataCite 核验日期统一误标为 `Crossref 完整日期` 的问题，按 `metadata_verification` 实际注册源分别标注 `Crossref 完整日期`、`DataCite <dateType> 完整日期` 或 `核验未获完整日精度`，并在 DataCite 日期提取中确保 `Submitted`/`Published`/`Issued` 优先于元数据 `Created` 日期。
 
@@ -8,7 +10,7 @@
 
 对齐 Semantic Scholar 外发与语种冲突契约：`fetch.py enrich` 新增 `--no-s2` 可选开关以支持完全关闭向 Semantic Scholar `paper/batch` 发送公开 DOI，并在跨源出现非英语标记时保护既有非英语判断或撤销存在冲突的英文标签；在 `docs/PRIVACY.md`、`SKILL.md` 与 `docs/ACCEPTANCE.md` 同步外发范围与验收进展，在 `check_repository.py` 建立可读性友好的脚本规模自动检查，并新增旧研究线升级数据保留回归测试。
 
-## 未发布：阶段 C 阅读体验、次周追更闭环与跨领域实测修复
+### 阶段 C 阅读体验、次周追更闭环与跨领域实测修复
 
 重构 `digest.md` 为阅读者优先排版：首屏展示可选 `overview` 本期导读与阅读顺序、四层推荐理由、原文引句及 `[开放全文/PDF]` 直达链接，合并同一论文的重复命中通道计数并消除冗余标点，将通道战报、上游失败提示与筛选运行参数统一下沉至文末 `## 方法与审计记录`。增强 `review.md` 选文上下文，为每篇评估卡片补齐发表日期、刊物、文献类型、命中通道与施引种子，并在 `skipped` 与 `deferred` 列表中附带论文标题、年份与 DOI，便于核查缺额原因。
 
@@ -16,7 +18,7 @@
 
 根据计算机软件工程智能体方向洁净环境双期实测暴露的真实摩擦与三路异构模型同池双盲评审共识完成闭环改进：`fetch.py verify` 新增 DataCite 官方接口支持（直连核验 `10.48550/`、`10.5281/`、`10.17605/` 等预印本/制品 DOI，并对其他 Crossref `HTTP 404` 自动回退 DataCite），失败时明确指出具体候选 ID 与 DOI；`fetch.py` 任意子命令位置均支持 `-h`/`--help`；`fetch.py pool archive` 新增 `--dry-run` 归档预览；全部入口脚本补齐 `python3 -I` 隔离模式导入兼容；`sift.py validate` 要求早于 `recent_since` 的跨域条目显式填写 `screening_note` 说明跨期采用依据；`SKILL.md` 明确既有基准审计优先归入 `adjacent` 以保障 `core` 方法密度，并要求推荐理由的范围限定与发表时序严格锚定元数据及摘要字面证据。
 
-## 未发布：阶段 B 单阶段载荷瘦身、稳健连接池与权威补全
+### 阶段 B 单阶段载荷瘦身、稳健连接池与权威补全
 
 经跨三条研究线 20 篇跨层样本实网对比验证后，将默认 Jev 问题集切换为单阶段 6 题 `paper-radar-jev-v2`：保留 `layer` 的全部 6 个选项（含 `canonical`），移除全仓未消费的 `analogy_status` 与 `transfer_boundary`，并从远程候选卡片中移除重复的 `abstract_sentences`（同步更新 `support_sentence` 指令指向选项分句，本地审计记录继续保留确定性切句），实测输入 token 降至 `0.7572×`、输出 token 降至 `0.7240×`。`jev_rank.py` 与 `screening.py` 完整保留 `questions_for_v1` 与 `REMOTE_CARD_FIELDS_V1` 校验分支，历史 `paper-radar-jev-v1` 筛选包无需重跑即可通过校验。
 
@@ -24,7 +26,7 @@
 
 新增显式子命令 `fetch.py enrich`：仅对缺摘要、缺原生英语标签的候选及预印本按需查询 Semantic Scholar `POST /graph/v1/paper/batch`（逐条严格核对返回的 `externalIds.DOI` 与请求 DOI 一致，拒绝盲目按序配对与冲突摘要）、Crossref `relation` 与生物医学条件下的 Europe PMC 退避查询。严格只接受上游原生英语标签（OpenAlex `en`、Europe PMC `eng`、Crossref `en`，任一源标明非英语即否决，不引入本地停用词猜测器）。自动识别官方 `is-preprint-of`、`has-preprint` 与 `published_doi` 双向写入候选 `version_links`，在 `review.md` 顶部聚合提示，并在 `sift.py validate` 拦截同一期同时选入同一作品的多个版本（将 `proceedings-article` 与 `journal-article` 同列正式发表）。
 
-## 未发布：阶段 A 基础设施与契约修复
+### 阶段 A 基础设施与契约修复
 
 新增 `bear-sift-screening-v2` 与 `bear-sift-delivery-v2` 契约，解耦整池 `pool_hash` 对 `fetch.py verify` 核验时间戳和无关候选新增的误锁死，同时保留 `bear-sift-screening-v1`、`bear-sift-delivery-v1` 与 `paper-radar-delivery-v1` 的完整兼容校验。`validate_picks` 仍强制核查入选条目的远程输入指纹、完整答案契约、重算排序与摘要引句一致性，并在摘要与 `digest.md` 中透明报告筛选后新增的未评估候选数。Jev 8 题问题集（`paper-radar-jev-v1`）、默认 `review` 模式与默认 `--limit 40` 保持不变。
 
@@ -32,7 +34,7 @@
 
 补齐 `S2_API_KEY` 配置别名回退与失败通道战报闭环：`fetch.py --report` 在上游失败（exit 3）与可选通道跳过（exit 2）时仍写出规范战报，`sift.py render` 将失败通道显式渲染为上游失败而非零结果。新增 `profile_snapshot.py create --recent-since/--max-per-seed`、`fetch.py work` 多 ID 批量查询与 `--from-file` 外部发现列表导入、OpenAlex `per-page=200` 与 `refs`/`canon` 首跳 `select=id,referenced_works`、`sift.py screen` 自动落盘 `send-plan-*.json`，以及串联核验与渲染的 `sift.py deliver` 子命令。
 
-## 未发布：真实阅读场景的指令修订
+### 真实阅读场景的指令修订
 
 按维护者决定，用户配置 Jev 即启用研究任务内自动调用，取消首次、逐批和重试时的重复确认。将外发范围及费用说明前置到配置文档，明确本地 plan 是审计步骤，统一更新执行入口、使用说明与验收要求。宿主平台的独立权限检查仍生效。
 
