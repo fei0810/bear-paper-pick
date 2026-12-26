@@ -1,7 +1,10 @@
 """Bind Jev decisions to candidate evidence and the final reading list."""
 import hashlib
 import json
+from pathlib import Path
+import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch
 import jev_rank
 

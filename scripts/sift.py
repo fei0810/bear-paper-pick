@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fetch
 import jev_rank
 import screening

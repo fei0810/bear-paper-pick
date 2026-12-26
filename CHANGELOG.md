@@ -1,5 +1,13 @@
 # 变更记录
 
+## 未发布：阶段 C 阅读体验、次周追更闭环与跨领域实测修复
+
+重构 `digest.md` 为阅读者优先排版：首屏展示可选 `overview` 本期导读与阅读顺序、四层推荐理由、原文引句及 `[开放全文/PDF]` 直达链接，合并同一论文的重复命中通道计数并消除冗余标点，将通道战报、上游失败提示与筛选运行参数统一下沉至文末 `## 方法与审计记录`。增强 `review.md` 选文上下文，为每篇评估卡片补齐发表日期、刊物、文献类型、命中通道与施引种子，并在 `skipped` 与 `deferred` 列表中附带论文标题、年份与 DOI，便于核查缺额原因。
+
+打通次周持续追更与反馈闭环：`fetch.py seen feedback` 支持 `--note` 记录赞踩原因，并在下一期 `review.md` 顶部自动生成只读 `## 历史反馈参考`；`profile_snapshot.py` 新增 `update` 子命令支持原地推进 `--recent-since`、增删种子与更新研究轴；`sift.py` 预排优先保障 `recent_since` 窗口内新作与经典回溯通道候选，`sift.py screen` 新增 `--fresh` 仅评估往期完整运行尚未覆盖的新候选；新增零网络调用的 `sift.py status`（别名 `doctor`）汇总配置、活跃候选与反馈状态。
+
+根据计算机软件工程智能体方向洁净环境双期实测暴露的真实摩擦完成四项修复：`fetch.py verify` 新增 DataCite 官方接口支持（直连核验 `10.48550/`、`10.5281/`、`10.17605/` 等预印本/制品 DOI，并对其他 Crossref `HTTP 404` 自动回退 DataCite，覆盖计算机会议集 DOI），失败时明确指出具体候选 ID 与 DOI；`fetch.py` 任意子命令位置均支持 `-h`/`--help`；`fetch.py pool archive` 新增 `--dry-run` 归档预览；全部入口脚本补齐 `python3 -I` 隔离模式同目录导入兼容。
+
 ## 未发布：阶段 B 单阶段载荷瘦身、稳健连接池与权威补全
 
 经跨三条研究线 20 篇跨层样本实网对比验证后，将默认 Jev 问题集切换为单阶段 6 题 `paper-radar-jev-v2`：保留 `layer` 的全部 6 个选项（含 `canonical`），移除全仓未消费的 `analogy_status` 与 `transfer_boundary`，并从远程候选卡片中移除重复的 `abstract_sentences`（同步更新 `support_sentence` 指令指向选项分句，本地审计记录继续保留确定性切句），实测输入 token 降至 `0.7572×`、输出 token 降至 `0.7240×`。`jev_rank.py` 与 `screening.py` 完整保留 `questions_for_v1` 与 `REMOTE_CARD_FIELDS_V1` 校验分支，历史 `paper-radar-jev-v1` 筛选包无需重跑即可通过校验。

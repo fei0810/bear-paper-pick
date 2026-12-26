@@ -26,7 +26,7 @@ Windows 没有 fcntl，那里仍须串行。
   s2 --pos id[,id...] [--neg id,...] [--limit N] [--save F]
                                                        S2 推荐，429 → exit 2
   bibtex <id> [id...]
-  pool archive <candidates.json> [--max N]        按已推、旧 search、最老 search 的顺序归档
+  pool archive <candidates.json> [--max N] [--dry-run] 按已推、旧 search、最老 search 的顺序归档（可预览）
   seen init|add|feedback|list <F> [参数]          seen.json 维护：
       seen init F [--force] / seen add F <id> <title> [--doi DOI] / seen feedback F <id> up|down [--note 原因] / seen list F
 
@@ -36,6 +36,7 @@ Windows 没有 fcntl，那里仍须串行。
 """
 import contextlib, datetime, hashlib, html, json, os, re, socket, sys, tempfile, time, unicodedata, urllib.error, urllib.parse, urllib.request, uuid
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     import fcntl
 except ImportError:  # Windows：没有 fcntl，退化为单写者，SKILL.md 要求串行调用 --save
@@ -292,33 +293,56 @@ def merge_provenance(existing, incoming):
         provenance.append(event)
 
 
+DATACITE_DOI_PREFIXES = ("10.48550/", "10.5281/", "10.17605/")
+
+
+def _verify_one_doi(paper_id, doi):
+    qdoi = urllib.parse.quote(doi, safe="")
+    dc_url = "https://api.datacite.org/dois/" + qdoi
+    try:
+        if not doi.startswith(DATACITE_DOI_PREFIXES):
+            source = "https://api.crossref.org/works/" + qdoi
+            try:
+                msg = get(source)["message"]
+                verified = {"source": source, "verified_at": utc_now(), "title": (msg.get("title") or [""])[0], "doi": msg.get("DOI")}
+                date, precision = None, "unknown"
+                for field in ("published-online", "published", "published-print"):
+                    parts = (msg.get(field) or {}).get("date-parts") or []
+                    if parts and len(parts[0]) == 3:
+                        date, precision, verified["date_field"] = datetime.date(*parts[0]).isoformat(), "day", field
+                        break
+                verified.update(publication_date=date, date_precision=precision)
+                return verified
+            except urllib.error.HTTPError as err:
+                if err.code != 404: raise
+        attrs = (get(dc_url).get("data") or {}).get("attributes") or {}
+    except (urllib.error.HTTPError, UpstreamError, *NETWORK_ERRORS) as err:
+        raise UpstreamError(f"核验失败 {paper_id} ({doi}): {_sanitize_error(err)}") from err
+    verified = {"source": dc_url, "verified_at": utc_now(), "title": ((attrs.get("titles") or [{}])[0]).get("title") or "", "doi": attrs.get("doi")}
+    date, precision = None, "unknown"
+    dc_dates = sorted((str(d.get("date"))[:10], d.get("dateType") or "date") for d in (attrs.get("dates") or [])
+                      if isinstance(d, dict) and d.get("dateType") in {"Submitted", "Issued", "Published", "Created"}
+                      and re.match(r"^\d{4}-\d{2}-\d{2}", str(d.get("date") or "")))
+    for d_txt, d_type in dc_dates:
+        try: date, precision, verified["date_field"] = datetime.date.fromisoformat(d_txt).isoformat(), "day", f"datacite:{d_type}"; break
+        except ValueError: pass
+    verified.update(publication_date=date, date_precision=precision)
+    return verified
+
+
 def verify_metadata(path, paper_ids):
-    """Cross-check DOI/title and date precision; preserve source values."""
+    """Cross-check DOI/title and date precision via Crossref/DataCite; preserve source values."""
     pool = load_list(path, "candidates.json")
     by_id = {item["id"]: item for item in pool}
     changes = {}
+    clean = lambda text: re.sub(r"[^\w]", "", html.unescape(re.sub(r"<[^>]+>", "", text)).casefold())
     for paper_id in dict.fromkeys(paper_ids):
         if paper_id not in by_id or not by_id[paper_id].get("doi"):
             raise StateError(f"{paper_id}: 不在池中或没有 DOI")
         item = by_id[paper_id]
         doi = doi_key(item["doi"])
-        source = "https://api.crossref.org/works/" + urllib.parse.quote(doi, safe="")
-        message = get(source)["message"]
-        title = (message.get("title") or [""])[0]
-        clean = lambda text: re.sub(r"[^\w]", "", html.unescape(re.sub(r"<[^>]+>", "", text)).casefold())
-        verified = {"source": source, "verified_at": utc_now(), "title": title, "doi": message.get("DOI")}
-        conflict = clean(title) != clean(item["title"]) or doi_key(message.get("DOI")) != doi
-        date = None
-        precision = "unknown"
-        # Prefer a complete online date to a print issue's month padded to day 1.
-        for field in ("published-online", "published", "published-print"):
-            parts = (message.get(field) or {}).get("date-parts") or []
-            if parts and len(parts[0]) == 3:
-                date = datetime.date(*parts[0]).isoformat()
-                precision = "day"
-                verified["date_field"] = field
-                break
-        verified.update(publication_date=date, date_precision=precision)
+        verified = _verify_one_doi(paper_id, doi)
+        conflict = clean(verified["title"]) != clean(item["title"]) or doi_key(verified.get("doi")) != doi
         changes[paper_id] = (doi, conflict, verified)
     with locked(path):
         pool = load_list(path, "candidates.json")
@@ -567,12 +591,12 @@ def bibtex(w, year_override=None, used_keys=None):
     return bibtex_record(record(w, "-"), year_override, used_keys)
 
 
-def archive_pool(path, maximum=300):
+def archive_pool(path, maximum=300, dry_run=False):
     """Archive only the documented low-value candidates; never silently discard the rest."""
     with locked(path):
-        _archive_pool_unlocked(path, maximum)
+        _archive_pool_unlocked(path, maximum, dry_run)
 
-def _archive_pool_unlocked(path, maximum):
+def _archive_pool_unlocked(path, maximum, dry_run=False):
     candidates = load_list(path, "candidates.json")
     if len(candidates) <= maximum:
         print(f"# 候选池 {len(candidates)}，未超过 {maximum}，无需归档")
@@ -599,6 +623,10 @@ def _archive_pool_unlocked(path, maximum):
     kept = [item for item in candidates if id(item) not in archived_ids]
     if not archived:
         print(f"# 候选池 {len(candidates)} 超过 {maximum}，但没有符合规则的可归档记录")
+        return
+    if dry_run:
+        sample = "；".join(f"{x.get('id')}({str(x.get('title') or '')[:32]})" for x in archived[:5])
+        print(f"# 预览将归档 {len(archived)} 条｜活跃池将余 {len(kept)}｜示例：{sample}")
         return
     timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     archive_path = os.path.join(directory, "archive", f"candidates-{timestamp}-{uuid.uuid4().hex[:8]}.json")
@@ -656,9 +684,9 @@ def main():
     RUN_ID, RAW_DIR = uuid.uuid4().hex, None
     REQUEST_LOG.clear(); LIMIT_NOTES.clear()
     args = sys.argv[1:]
-    if not args or args in (["--help"], ["-h"]): print(__doc__); return
+    if not args or "-h" in args or "--help" in args: print(__doc__); return
     cmd, rest = args[0], args[1:]
-    valid_flags = {"--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--note", "--noabstract", "--verbose", "--force"}
+    valid_flags = {"--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--note", "--noabstract", "--verbose", "--force", "--dry-run"}
     unknown = [x for x in rest if x.startswith("--") and x not in valid_flags]
     if unknown: raise UsageError("未知参数：" + ", ".join(unknown))
     def opt(n, d=None):
@@ -887,11 +915,11 @@ def main():
                 print(bibtex(get(f"{BASE}/works/{identifier}"), yv, used_keys))
         elif cmd == "pool":
             if len(rest) < 2 or rest[0] != "archive":
-                raise UsageError("用法: pool archive <candidates.json> [--max N]")
+                raise UsageError("用法: pool archive <candidates.json> [--max N] [--dry-run]")
             maximum = int_opt("--max", "300")
             if maximum < 1:
                 raise UsageError("--max 必须为正整数")
-            archive_pool(rest[1], maximum)
+            archive_pool(rest[1], maximum, dry_run="--dry-run" in rest)
         elif cmd == "seen":
             need = {"init": 2, "list": 2, "add": 4, "feedback": 4}
             if not rest or rest[0] not in need or len(rest) < need[rest[0]]:

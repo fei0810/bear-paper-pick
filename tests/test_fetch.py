@@ -400,6 +400,55 @@ class FetchRegressionTests(unittest.TestCase):
             self.assertIn("execution verification", updated["positive_axes"][0]["description"])
             self.assertEqual(updated["negative_axes"][0]["id"], "pure_chat")
 
+    def test_verify_datacite_arxiv_fallback_subcommand_help_and_archive_dry_run(self):
+        import urllib.error
+        with tempfile.TemporaryDirectory() as directory:
+            pool_path = Path(directory) / "candidates.json"
+            items = [
+                {"id": "W_arxiv", "doi": "10.48550/arxiv.2511.13646", "title": "Live-SWE-agent: Can Software Engineering Agents Self-Evolve on the Fly?", "year": 2025, "publication_date": "2025-11-01", "channel": "search:swe"},
+                {"id": "W_zen", "doi": "10.9999/custom-datacite.1", "title": "Custom DataCite Paper", "year": 2026, "channel": "search:swe"},
+                {"id": "W_old", "doi": "10.1000/old", "title": "Old Search Paper", "year": 2012, "channel": "search:swe"},
+            ]
+            pool_path.write_text(json.dumps(items), encoding="utf-8")
+
+            def fake_get(url, headers=None, body=None):
+                if "crossref.org" in url:
+                    raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+                if "api.datacite.org/dois/10.48550%2Farxiv.2511.13646" in url:
+                    return {"data": {"attributes": {
+                        "doi": "10.48550/arxiv.2511.13646",
+                        "titles": [{"title": "Live-SWE-agent: Can Software Engineering Agents Self-Evolve on the Fly?"}],
+                        "dates": [
+                            {"date": "2025-11-24T15:55:51Z", "dateType": "Submitted", "dateInformation": "v3"},
+                            {"date": "2025-11-17T17:58:18Z", "dateType": "Submitted", "dateInformation": "v1"},
+                        ],
+                    }}}
+                if "api.datacite.org/dois/10.9999%2Fcustom-datacite.1" in url:
+                    return {"data": {"attributes": {
+                        "doi": "10.9999/custom-datacite.1",
+                        "titles": [{"title": "Custom DataCite Paper"}],
+                        "dates": [{"date": "2026-06-15", "dateType": "Issued"}],
+                    }}}
+                raise AssertionError(url)
+
+            with patch.object(fetch, "get", fake_get):
+                self.run_main("verify", str(pool_path), "W_arxiv", "W_zen")
+            verified = {it["id"]: it for it in json.loads(pool_path.read_text(encoding="utf-8"))}
+            self.assertFalse(verified["W_arxiv"]["metadata_conflict"])
+            self.assertEqual(verified["W_arxiv"]["publication_date"], "2025-11-17")
+            self.assertEqual(verified["W_arxiv"]["metadata_verification"]["date_field"], "datacite:Submitted")
+            self.assertFalse(verified["W_zen"]["metadata_conflict"])
+            self.assertEqual(verified["W_zen"]["publication_date"], "2026-06-15")
+
+            # Subcommand --help prints docstring instead of raising UsageError
+            help_out = self.run_main("verify", "--help")
+            self.assertIn("paper-radar 取数助手", help_out)
+
+            # pool archive --dry-run previews without mutating candidates.json
+            preview = self.run_main("pool", "archive", str(pool_path), "--max", "2", "--dry-run")
+            self.assertIn("预览将归档 1 条", preview)
+            self.assertEqual(len(json.loads(pool_path.read_text(encoding="utf-8"))), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
