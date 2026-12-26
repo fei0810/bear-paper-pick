@@ -97,6 +97,17 @@ def main(argv=None):
     create.add_argument("--out", required=True)
     validate = sub.add_parser("validate", help="校验已有画像快照")
     validate.add_argument("profile")
+    upd = sub.add_parser("update", help="推进时间窗或增量更新已有画像快照")
+    upd.add_argument("profile", help="原画像路径")
+    upd.add_argument("--out", help="输出路径（默认原地原子更新）")
+    upd.add_argument("--recent-since", help="更新近邻/相邻时间窗起点：YYYY-MM-DD")
+    upd.add_argument("--clear-recent-since", action="store_true", help="清除 recent_since 时间窗限制")
+    upd.add_argument("--max-per-seed", type=int, help="更新同种子施引入选上限")
+    upd.add_argument("--add-seed", action="append", default=[], help="追加种子 ID")
+    upd.add_argument("--axis", action="append", default=[], help="新增或按 ID 更新正画像轴：ID=英文说明")
+    upd.add_argument("--negative-axis", action="append", default=[], help="新增或按 ID 更新负画像轴：ID=英文说明")
+    upd.add_argument("--logical-form", help="更新逻辑形说明")
+    upd.add_argument("--layer-target", action="append", default=[], help="更新配比：core=2-4")
     args = parser.parse_args(argv)
     try:
         if args.command == "create":
@@ -124,6 +135,32 @@ def main(argv=None):
             validate_profile(profile)
             write_json(profile, args.out)
             print(f"画像快照已写入：{args.out}")
+        elif args.command == "update":
+            profile = read_profile(args.profile)
+            for seed in args.add_seed:
+                if seed.strip() and seed.strip() not in profile["seed_ids"]:
+                    profile["seed_ids"].append(seed.strip())
+            for key, raw_list in (("positive_axes", args.axis), ("negative_axes", args.negative_axis)):
+                by_axis = {a["id"]: idx for idx, a in enumerate(profile[key])}
+                for raw in raw_list:
+                    parsed = parse_axis(raw)
+                    if parsed["id"] in by_axis: profile[key][by_axis[parsed["id"]]] = parsed
+                    else: by_axis[parsed["id"]] = len(profile[key]); profile[key].append(parsed)
+            if args.logical_form is not None:
+                profile["logical_form"] = args.logical_form.strip()
+            for item in args.layer_target:
+                layer, target = parse_layer_target(item)
+                profile["layer_targets"][layer] = target
+            policy = dict(profile.get("selection_policy") or {})
+            if args.clear_recent_since: policy.pop("recent_since", None)
+            if args.recent_since: policy["recent_since"] = args.recent_since.strip()
+            if args.max_per_seed is not None: policy["max_per_seed"] = args.max_per_seed
+            if policy: profile["selection_policy"] = policy
+            else: profile.pop("selection_policy", None)
+            validate_profile(profile)
+            target_out = args.out or args.profile
+            write_json(profile, target_out)
+            print(f"画像快照已更新：{target_out}")
         else:
             profile = read_profile(args.profile)
             print(f"有效画像：{profile['line_name']}｜正画像轴 {len(profile['positive_axes'])}｜负画像轴 {len(profile['negative_axes'])}")

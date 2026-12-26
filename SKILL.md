@@ -8,9 +8,9 @@ license: Apache-2.0
 
 本工具交付核心近邻、相邻启发、跨域同构和经典回溯四层推荐。Python 脚本负责取数、状态、机械校验和书目渲染；宿主 Agent 负责语义分层、推荐理由和跨域判断。Jev 是默认的语义筛选引擎，宿主 Agent 根据其结果完成选题并解释分歧。公开 API 元数据和摘要均不是全文证据。
 
-## 进入已有研究线
+## 进入已有研究线与环境检查
 
-先读用户指定目录中的 `profile_snapshot.json`、`seeds.txt`、`seen.json` 和最近一期 `digest/`。已有目录（包括旧 paper-radar-data）保持原位。新线默认使用当前项目的 `bear-paper-pick-data/<线名>/`，不写入安装目录。多条线无法消歧时列出线名；不要默认全部执行。
+开始前可运行 `sift.py status`（别名 `doctor`）做零网络环境体检，确认 Python、配置文件与 `TYPESAFE_API_KEY` / `OPENALEX_API_KEY` / `S2_API_KEY` 就绪状态；传入 `--pool` 与 `--profile` 可一并查看研究线时间窗、已推反馈、未评估新作数与待补摘要数。进入已有研究线时，先读用户指定目录中的 `profile_snapshot.json`、`seeds.txt`、`seen.json` 和最近一期 `digest/`。已有目录（包括旧 paper-radar-data）保持原位。新线默认使用当前项目的 `bear-paper-pick-data/<线名>/`，不写入安装目录。多条线无法消歧时列出线名；不要默认全部执行。
 
 `profile_snapshot.json` 是本期机器筛选规则的事实来源，`seeds.txt` 补充经确认的多版本标识，`seen.json` 是已推和逐条反馈的事实来源。`profile.md` 只保存背景、用户反馈原话和变更说明，不声称由脚本自动学习或同步。修改画像时说明变化并保留旧快照。
 
@@ -21,10 +21,10 @@ license: Apache-2.0
 1. 用 `fetch.py work` 核对 1 至 5 篇种子（支持一次传入多 ID 或 `--from-file` 导入外部发现的公开 DOI/W 号列表）。将已确认的 W 号、DOI 和 arXiv 标识写入 `seeds.txt`，同一篇可占一行多个标识；相关论文不是同一论文的版本。创建有非空逻辑形的 `profile_snapshot.json`，可同时通过 `--recent-since` 与 `--max-per-seed` 写入筛选窗口与同种子上限。
 2. 分四层取数。近邻用 `cites` 和 `authorworks`，相邻与跨域用 `search`，经典用 `refs` 和 `canon`。按研究问题确定检索范围，检索取回量与 Jev 请求预算分别记录，不能用少量连通性样本替代真实阅读任务。每条命令带 `--save`、`--raw-dir`、`--report`，保留实际时间窗、截断状态与上游失败记录。配置 `SEMANTIC_SCHOLAR_API_KEY`（兼容别名 `S2_API_KEY`）才启用 S2；失败或跳过须在本层如实说明，不得把上游失败报作零结果。候选池存在缺摘要、缺原生英语标签或含预印本时，可显式运行 `fetch.py enrich` 按需补齐权威摘要、官方英语标记与预印本版本关联（`version_links`）。
 3. 读 [jev-policy.md](references/jev-policy.md)。用户已配置 Jev 时可直接运行 `sift.py screen`（默认使用单阶段 6 题 `paper-radar-jev-v2` 与 `C<=4` Keep-Alive 连接池，执行前自动写出本地 `send-plan-*.json` 审计预览），如需零网络、无密钥预先检查则先运行 `sift.py screen --plan-only`。默认最多评估 40 篇（可按预算显式调高 `--limit` 至 1000 或附加 `--max-input-tokens`），超额候选明确暂缓；限制属于运行参数，不代表模型能力。
-4. 运行 `sift.py screen`，默认使用 Jev review，读取输出的 `review.md`（含官方 `version_links` 版本血统提示）和 `screening.json`，按 Jev 排序与依据审阅。运行异常时保留 JSONL 与 `failed_partial` 证据并报告，用户明确选择基础模式后才用 `--mode basic --reason` 继续；基础产出须标明未调用 Jev。
-5. 宿主 Agent 写 `selection.json`，仅提交候选 ID、层、理由，以及跨域同构说明或经典依据。同一期不可同时选入同一作品的多个版本（`journal-article` 与 `proceedings-article` 同列正式发表，`sift.py validate` 机械拦截同稿多版本同选）。改变 Jev 分层、采用排除项、未评估项或有风险标记的项，另写 `screening_note` 说明实际采用依据。默认配比为近邻 2 至 4、相邻 2 至 3、跨域 0 至 2、经典 1 至 2。任何层证据不足都允许缺额，但必须写原因，不填充无关论文。
-6. 使用 `sift.py deliver`（或依次执行 `fetch.py verify`、`sift.py validate` 与 `sift.py render`）核对拟选书目与日期并生成交付文件；仅有月份不能当作每月第一天。`bear-sift-screening-v2` 按入选条目的远程输入指纹校验：仅补充核验时间戳、同年完整日期或池内新增未评估候选时无需重新 screen；只有入选条目的题名、摘要、跨年年份或研究画像改变时才需在新输出目录重筛（相同 Jev 输入复用缓存）。首批阅读清单及用户要求详细解读时，另按 [阅读报告要求](references/workflow.md#阅读报告)写知识报告，明确实际执行者与来源范围。检查报告与 digest 的书目一致、事实依据、Jev 判断和采用说明，向用户交付后再用回执执行 `sift.py register`。登记可重复执行，下一期会剔除已推。
-7. 反馈使用 `fetch.py seen feedback` 追加记录；原因只按用户原意记录，未给原因则不猜。池超过 300 条时运行 `pool archive`；只报告实际归档的条目和仍超限部分。
+4. 运行 `sift.py screen`（持续追更期可先用 `profile_snapshot.py update --recent-since YYYY-MM-DD` 推进时间窗，`prerank` 会自动优先排入时间窗内新作与 `refs`/`canon` 经典候选，也可加 `--fresh` 仅评估往期尚未评估过的新候选）。默认使用 Jev review，读取输出的 `review.md`（含历史赞踩反馈参考、官方 `version_links` 血统提示、每篇书目体裁来源，以及带标题/DOI 的 `skipped` 与 `deferred` 清单）和 `screening.json`，按 Jev 排序与依据审阅。运行异常时保留 JSONL 与 `failed_partial` 证据并报告，用户明确选择基础模式后才用 `--mode basic --reason` 继续；基础产出须标明未调用 Jev。
+5. 宿主 Agent 写 `selection.json`，提交候选 ID、层、理由，可选顶层 `overview`（本期导读与阅读顺序建议），以及跨域同构说明或经典依据。同一期不可同时选入同一作品的多个版本（`journal-article` 与 `proceedings-article` 同列正式发表，`sift.py validate` 机械拦截同稿多版本同选）。改变 Jev 分层、采用排除项、未评估项或有风险标记的项，另写 `screening_note` 说明实际采用依据。默认配比为近邻 2 至 4、相邻 2 至 3、跨域 0 至 2、经典 1 至 2。任何层证据不足都允许缺额，但必须写原因，不填充无关论文。
+6. 使用 `sift.py deliver`（或依次执行 `fetch.py verify`、`sift.py validate` 与 `sift.py render`）核对拟选书目与日期并生成阅读优先排版的 `digest.md`（首屏呈现导读、四层推荐与开放获取 PDF 链接，通道战报与审计参数下沉至文末附录）；仅有月份不能当作每月第一天。`bear-sift-screening-v2` 按入选条目的远程输入指纹校验：仅补充核验时间戳、同年完整日期或池内新增未评估候选时无需重新 screen；只有入选条目的题名、摘要、跨年年份或研究画像改变时才需在新输出目录重筛（相同 Jev 输入复用缓存）。首批阅读清单及用户要求详细解读时，另按 [阅读报告要求](references/workflow.md#阅读报告)写知识报告，明确实际执行者与来源范围。检查报告与 digest 的书目一致、事实依据、Jev 判断和采用说明，向用户交付后再用回执执行 `sift.py register`。登记可重复执行，下一期会剔除已推。
+7. 反馈使用 `fetch.py seen feedback <seen.json> <id> up|down [--note "原因"]` 追加记录；原因只按用户原意记录，未给原因则不猜。池超过 300 条时运行 `pool archive`；只报告实际归档的条目和仍超限部分。
 
 ## 判断责任
 

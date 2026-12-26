@@ -5,6 +5,8 @@
 ## 画像与取数
 
 ```bash
+# 零网络检查本地环境与研究线水位（不会输出密钥值）
+python3 scripts/sift.py status
 LINE=../bear-paper-pick-data/demo
 mkdir -p "$LINE"
 python3 scripts/fetch.py work W4392168151
@@ -15,6 +17,8 @@ python3 scripts/profile_snapshot.py create --line demo \
   --logical-form "Test whether learned representations generalize under perturbations." \
   --recent-since 2026-07-01 --max-per-seed 2 \
   --out "$LINE/profile_snapshot.json"
+# 后续周更可直接推进时间窗或增补种子/画像轴（建议保留上一期快照备份）：
+# python3 scripts/profile_snapshot.py update "$LINE/profile_snapshot.json" --recent-since 2026-10-01
 python3 scripts/fetch.py seen init "$LINE/seen.json"
 python3 scripts/fetch.py cites W4392168151 --since 2026-07-01 --to 2026-09-29 --limit 50 \
   --save "$LINE/candidates.json" --raw-dir "$LINE/runs/raw" --report "$LINE/runs/core.json"
@@ -22,6 +26,7 @@ python3 scripts/fetch.py search '"single-cell" AND "foundation model"' --since 2
   --save "$LINE/candidates.json" --raw-dir "$LINE/runs/raw" --report "$LINE/runs/adjacent.json"
 # 可选：对缺摘要/缺原生英语标签的条目及预印本按需补查 S2 Batch、Crossref relation 与生物医学 Europe PMC。
 python3 scripts/fetch.py enrich "$LINE/candidates.json" --raw-dir "$LINE/runs/raw" --report "$LINE/runs/enrich.json"
+python3 scripts/sift.py status --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json"
 ```
 
 日期只是可运行示例，每期使用实际窗口。跨域检索词来自画像的逻辑形，不硬加 LLM 等与领域无关的限定词。refs 最多解析 100 篇并按共引规则入池；canon 目前每个种子最多采样 100 篇施引文献，属于采样正典线索，不承诺完整引文网络。
@@ -37,9 +42,10 @@ python3 scripts/fetch.py enrich "$LINE/candidates.json" --raw-dir "$LINE/runs/ra
 ```bash
 REVIEW="$LINE/review/2026-W40-r1"
 python3 scripts/sift.py screen --pool "$LINE/candidates.json" --profile "$LINE/profile_snapshot.json" --out "$REVIEW" --limit 40
+# 持续周更若只需评估往期尚未评估过的新入池候选，可追加 --fresh
 ```
 
-读取 `review.md`：若候选池包含官方版本关联（`is-preprint-of`、`has-preprint`、`published_doi`），顶部先聚合列出版本血统提示（`journal-article` 与 `proceedings-article` 同列正式发表，同一期不可同时选入同一作品的多个版本）；随后按 Jev 默认审阅顺序展示分层、命中研究轴、摘要句和复核信号。`screening.json` 保存完整本地审计并绑定候选与画像。`sift.py screen` 默认 `--limit 40`（可显式调高至 1000 或附加 `--max-input-tokens`），默认并发 `--concurrency 4`（遇 `429/529/5xx` 按 `Retry-After` 退避并自动降级至串行 `C=1`）。宿主 Agent 按结果选题，并对改变分层、排除项、异常回答或未经评估的采用填写具体 `screening_note`；不得用“人工确认”这种空话代替证据。
+读取 `review.md`：顶部依次展示近期历史赞踩反馈参考（如有）与官方版本血统提示（`journal-article` 与 `proceedings-article` 同列正式发表，同一期不可同时选入同一作品的多个版本）；每篇候选均附带 `刊名｜发表日期｜文献类型｜发现通道｜施引种子` 书目行与 Jev 分层、命中研究轴、摘要句和复核信号；底部 `skipped` 与 `deferred` 均列出具体标题、刊名与 DOI 以便核查是否需要 `enrich` 或手工查证。`screening.json` 保存完整本地审计并绑定候选与画像。`sift.py screen` 默认 `--limit 40`（可显式调高至 1000 或附加 `--max-input-tokens`），默认并发 `--concurrency 4`（遇 `429/529/5xx` 按 `Retry-After` 退避并自动降级至串行 `C=1`）。宿主 Agent 按结果选题，并对改变分层、排除项、异常回答或未经评估的采用填写具体 `screening_note`；不得用“人工确认”这种空话代替证据。
 
 screen 固定使用 review，即使旧 `.env` 仍为 shadow；直接调用 jev_rank.py 的对照实验可保留 shadow。缺 key 或 API 失败会报错，不会自动变成基础模式。若用户选择基础模式，用独立输出目录执行：
 
@@ -58,6 +64,7 @@ python3 scripts/sift.py screen --pool "$LINE/candidates.json" --profile "$LINE/p
   "line": "demo",
   "run_id": "2026-W40",
   "as_of": "2026-09-29",
+  "overview": "本期围绕单细胞扰动泛化问题，建议先读核心近邻中的简单基线对照实验。",
   "picks": [
     {"id": "W4412929241", "layer": "core", "why": "直接比较单细胞扰动预测模型与简单基线。"}
   ],

@@ -370,6 +370,36 @@ class FetchRegressionTests(unittest.TestCase):
             # EPMC 'fre' vetoes stamping abstract_language='en'
             self.assertIsNone(enriched["W_french"]["abstract_language"])
 
+    def test_feedback_note_and_profile_snapshot_update_workflow(self):
+        import profile_snapshot
+        with tempfile.TemporaryDirectory() as directory:
+            seen = str(Path(directory) / "seen.json")
+            self.run_main("seen", "init", seen)
+            self.run_main("seen", "add", seen, "W1", "Retrospective Cohort Paper")
+            self.run_main("seen", "feedback", seen, "W1", "down", "--note", "回顾性小样本病例对照，非前瞻筛查")
+            listed = self.run_main("seen", "list", seen)
+            self.assertIn("回顾性小样本病例对照", listed)
+            state = json.loads(Path(seen).read_text(encoding="utf-8"))
+            self.assertEqual(state[0]["feedback"][-1]["note"], "回顾性小样本病例对照，非前瞻筛查")
+
+            prof_path = Path(directory) / "profile.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(profile_snapshot.main([
+                    "create", "--line", "cs-agents", "--seed", "W1",
+                    "--axis", "method=Tool-use planning", "--logical-form", "Plan and verify.",
+                    "--recent-since", "2026-07-01", "--out", str(prof_path),
+                ]), 0)
+                self.assertEqual(profile_snapshot.main([
+                    "update", str(prof_path), "--recent-since", "2026-10-01",
+                    "--add-seed", "W2", "--axis", "method=Tool-use planning with execution verification",
+                    "--negative-axis", "pure_chat=Prompt-only chat without environment verification",
+                ]), 0)
+            updated = json.loads(prof_path.read_text(encoding="utf-8"))
+            self.assertEqual(updated["selection_policy"]["recent_since"], "2026-10-01")
+            self.assertEqual(updated["seed_ids"], ["W1", "W2"])
+            self.assertIn("execution verification", updated["positive_axes"][0]["description"])
+            self.assertEqual(updated["negative_axes"][0]["id"], "pure_chat")
+
 
 if __name__ == "__main__":
     unittest.main()

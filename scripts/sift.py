@@ -49,6 +49,8 @@ def validate(selection, pool, profile, seeds, seen, packet=None):
     errors, counts, cited = [], Counter(), Counter()
     if selection.get("line") != profile["line_name"]:
         errors.append("selection.line 与画像不一致")
+    if selection.get("overview") is not None and not isinstance(selection.get("overview"), str):
+        errors.append("overview 须为字符串")
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}", str(selection.get("run_id", ""))):
         errors.append("run_id 须为安全的文件名，至多 80 字符")
     try:
@@ -160,6 +162,39 @@ def md(value):
     return re.sub(r"([\\`*_{}\[\]<>#|])", r"\\\1", str(value or "")).replace("\n", " ")
 
 
+def _format_layer_channels(entries):
+    parts, plain_counts = [], {}
+    plain_order = []
+    for entry in entries:
+        if entry["status"] == "skipped":
+            parts.append(("raw", ("跳过：" + md(entry.get("reason") or "未说明原因")).rstrip("。.")))
+        elif entry["status"] == "failed":
+            parts.append(("raw", f"{md(entry.get('channel') or '通道')} 失败（上游错误，非零结果）：{md(entry.get('error') or '请求未完成')}".rstrip("。.")))
+        elif not entry.get("limits"):
+            ch = entry["channel"]
+            if ch not in plain_counts:
+                plain_counts[ch] = [0, 0]
+                plain_order.append(ch)
+                parts.append(("plain", ch))
+            plain_counts[ch][0] += 1
+            plain_counts[ch][1] += entry.get("returned", 0)
+        else:
+            detail = f"{entry['channel']} 取回 {entry['returned']} 条"
+            for limit in entry.get("limits", []):
+                if limit.get("truncated"): detail += f"（命中 {limit['total']}，达到本次上限，结果有截断）"
+                if "reference_union" in limit: detail += f"（参考并集 {limit['reference_union']}，解析 {limit['resolved']}；按共引或前 20 入池）"
+                if "sampling" in limit: detail += "（" + limit["sampling"] + "）"
+            parts.append(("raw", detail.rstrip("。.")))
+    rendered = []
+    for kind, val in parts:
+        if kind == "plain":
+            runs, total = plain_counts[val]
+            rendered.append(f"{val} 取回 {total} 条" if runs == 1 else f"{val}（{runs} 次）共取回 {total} 条")
+        else:
+            rendered.append(val)
+    return "；".join(rendered) + "。"
+
+
 def render(selection, pool, profile, seeds, seen, channels, destination, packet=None):
     if packet is None:
         raise ValueError("本期交付需要 screening.json；基础模式也须明确记录原因")
@@ -169,25 +204,11 @@ def render(selection, pool, profile, seeds, seen, channels, destination, packet=
     if destination.exists(): raise ValueError("输出目录已存在，请指定新的期次目录")
     by_id = {p["id"]: p for p in pool}
     chosen = [by_id[p["id"]] for p in selection["picks"]]
-    text = [f"# Bear Paper Pick：{md(selection['line'])}", "", f"截至 {selection['as_of']}，近邻与相邻窗口自 {profile.get('selection_policy', {}).get('recent_since') or '未指定'}。推荐理由由宿主 Agent 撰写，书目字段从冻结候选记录生成；摘要只支持相关性判断。", "", "## 通道战报", ""]
-    text[4:4] = ["## 筛选方式", "", md(screening.summary(packet, pool=pool, seeds=seeds, seen=seen)), ""]
-    for layer, entries in channels.items():
-        parts = []
-        for entry in entries:
-            if entry["status"] == "skipped":
-                parts.append("跳过：" + md(entry.get("reason") or "未说明原因"))
-            elif entry["status"] == "failed":
-                parts.append(f"{md(entry.get('channel') or '通道')} 失败（上游错误，非零结果）：{md(entry.get('error') or '请求未完成')}")
-            else:
-                detail = f"{entry['channel']} 取回 {entry['returned']} 条"
-                for limit in entry.get("limits", []):
-                    if limit.get("truncated"): detail += f"（命中 {limit['total']}，达到本次上限，结果有截断）"
-                    if "reference_union" in limit: detail += f"（参考并集 {limit['reference_union']}，解析 {limit['resolved']}；按共引或前 20 入池）"
-                    if "sampling" in limit: detail += "（" + limit["sampling"] + "）"
-                parts.append(detail)
-        text.append(f"{LAYERS[layer]}：{'；'.join(parts)}。")
-        text.append("")
-    text.extend(["各通道数量允许重叠；取回数不等于去重候选数或推荐数。", ""])
+    window = profile.get("selection_policy", {}).get("recent_since") or "未指定"
+    text = [f"# Bear Paper Pick：{md(selection['line'])}", "",
+            f"截至 {selection['as_of']}｜近邻与相邻窗口自 {window}｜本期入选 {len(chosen)} 篇。推荐理由由宿主 Agent 撰写，书目字段从冻结候选记录生成；摘要只支持相关性判断。", ""]
+    if isinstance(selection.get("overview"), str) and selection["overview"].strip():
+        text.extend(["## 本期导读", "", md(selection["overview"].strip()), ""])
     record_map = screening.records(packet)
     number = 0
     for layer, label in LAYERS.items():
@@ -203,16 +224,22 @@ def render(selection, pool, profile, seeds, seen, channels, destination, packet=
             text.extend([f"### {number}. {md(item['title'])}", "", f"{md(author_text or '作者缺失')}。{md(item.get('venue') or '刊名缺失')}。{date}。", ""])
             doi = fetch.doi_key(item.get("doi"))
             link = "https://doi.org/" + doi if doi else ("https://openalex.org/" + item['id'] if re.fullmatch(r"W\d+", item['id']) else None)
-            if link: text.extend([f"[来源]({link})", ""])
+            pdf = str(item.get("pdf") or "").strip()
+            links = ([f"[来源]({link})"] if link else []) + ([f"[开放全文/PDF]({pdf})"] if pdf.startswith(("http://", "https://")) and pdf != link else [])
+            if links: text.extend([" · ".join(links), ""])
             text.extend(["推荐理由：" + md(pick["why"]), ""])
-            for evidence in screening.pick_evidence(pick, packet, record_map=record_map, pool_by_id=by_id):
-                text.extend([md(evidence), ""])
             if layer == "cross_domain": text.extend(["同构与迁移边界：" + md(pick["isomorphism"]), ""])
             if layer == "canonical": text.extend(["经典依据：" + md(pick["canonical_basis"]), ""])
-            text.extend([f"候选 ID：{md(item['id'])}。取数时间：{md(item.get('fetched_at') or '旧记录未保存')}。", ""])
+            for evidence in screening.pick_evidence(pick, packet, record_map=record_map, pool_by_id=by_id):
+                text.extend([md(evidence), ""])
+            text.extend([f"候选 ID：{md(item['id'])}｜取数时间：{md(item.get('fetched_at') or '旧记录未保存')}。", ""])
         if not picks: text.extend([md(selection.get("shortfalls", {}).get(layer) or "本期无满足条件的候选。"), ""])
         elif layer in selection.get("shortfalls", {}): text.extend(["配额说明：" + md(selection["shortfalls"][layer]), ""])
-    text.extend(["## 反馈", "", "可回复条目编号加 👍 或 👎，也可说明原因；未说明原因时只记录反馈，不推断偏好。", ""])
+    text.extend(["## 方法与审计记录", "", "### 筛选方式", "", md(screening.summary(packet, pool=pool, seeds=seeds, seen=seen)), "", "### 通道战报", ""])
+    for layer, entries in channels.items():
+        text.extend([f"{LAYERS[layer]}：{_format_layer_channels(entries)}", ""])
+    text.extend(["各通道数量允许重叠；取回数不等于去重候选数或推荐数。", "",
+                 "## 反馈", "", "可回复条目编号加 👍 或 👎 并附原因（或执行 `fetch.py seen feedback <seen.json> <候选ID> up|down --note \"原因\"`）；未说明原因时只记录反馈，不推断偏好。", ""])
     keys = set()
     bib = "\n\n".join(fetch.bibtex_record(item, used_keys=keys) for item in chosen) + "\n"
     destination.mkdir(parents=True)
@@ -278,28 +305,51 @@ def register(receipt_path, pool_path, profile_path):
     return len(selection["picks"])
 
 
-def prerank(pool, profile, seeds, seen, top=40):
-    """Transparent lexical/channel baseline; no claim of scientific relevance."""
+def _previously_evaluated_ids(line_dir):
+    evaluated = set()
+    runs_dir = Path(line_dir) / "runs"
+    if not runs_dir.is_dir():
+        return evaluated
+    for run_path in sorted(runs_dir.glob("rank-run-*.json")):
+        try:
+            data = read(run_path)
+            if isinstance(data, dict) and data.get("status") == "complete":
+                evaluated.update(r["candidate_id"] for r in data.get("records", []) if isinstance(r, dict) and "candidate_id" in r)
+        except (OSError, ValueError):
+            pass
+    return evaluated
+
+
+def prerank(pool, profile, seeds, seen, top=40, *, excluded_ids=None):
+    """Transparent lexical/channel baseline; prioritizes in-window & classic candidates when recent_since is set."""
     stop = {"with", "from", "that", "this", "using", "uses", "research", "methods", "method", "data", "models", "model", "only", "into", "their", "through"}
     words = set(re.findall(r"[a-z]{4,}", " ".join(x["description"] for x in profile["positive_axes"]).lower())) - stop
     used = seeds | set().union(*(fetch.identity_keys(x) for x in seen))
+    skip_ids = set(excluded_ids or ())
+    window = (profile.get("selection_policy") or {}).get("recent_since")
     cards = []
     for item in pool:
-        if fetch.identity_keys(item) & used: continue
+        if item["id"] in skip_ids or (fetch.identity_keys(item) & used): continue
         channels = item.get("channels") or [item.get("channel")]
         matches = sorted(words & set(re.findall(r"[a-z]{4,}", (item["title"] + " " + item.get("abstract", "")).lower())))
         cites = item.get("cites_seeds") or list(filter(None, [item.get("cites_seed")]))
         score = len(matches) + min(len(channels), 3) + 2 * bool(cites)
-        cards.append({"id": item["id"], "title": item["title"], "year": item.get("year"), "publication_date": item.get("publication_date"), "channels": channels, "rule_score": score, "matched_words": matches, "abstract_available": bool(item.get("abstract"))})
-    return sorted(cards, key=lambda x: (-x["rule_score"], x["id"]))[:top]
+        pub = item.get("publication_date")
+        is_classic_ch = any(str(c or "") in {"refs", "canon"} for c in channels)
+        in_win = (not window) or is_classic_ch or bool(pub and pub >= window) or (not pub and isinstance(item.get("year"), int) and str(item["year"]) >= window[:4])
+        cards.append({"id": item["id"], "title": item["title"], "year": item.get("year"), "publication_date": pub,
+                      "venue": item.get("venue"), "type": item.get("type"), "channels": channels, "rule_score": score,
+                      "matched_words": matches, "abstract_available": bool(item.get("abstract")), "in_window": in_win})
+    return sorted(cards, key=lambda x: (not x["in_window"], -x["rule_score"], x["id"]))[:top]
 
 
 def screen(pool_path, profile_path, destination, mode="jev", reason=None, limit=40, plan_only=False, env_file=None, client=None,
-           *, concurrency=jev_rank.DEFAULT_CONCURRENCY, max_input_tokens=None):
+           *, concurrency=jev_rank.DEFAULT_CONCURRENCY, max_input_tokens=None, fresh=False):
     if limit < 1 or limit > 1000:
         raise ValueError("每次 screen 的 limit 须在 1 至 1000 之间")
     pool, profile, seeds, seen = context(pool_path, profile_path)
-    baseline = prerank(pool, profile, seeds, seen, max(1, len(pool)))
+    excluded = _previously_evaluated_ids(Path(pool_path).parent) if fresh else None
+    baseline = prerank(pool, profile, seeds, seen, max(1, len(pool)), excluded_ids=excluded)
     by_id = {p["id"]: p for p in pool}
     ordered = [by_id[c["id"]] for c in baseline]
     destination = Path(destination)
@@ -356,9 +406,46 @@ def deliver(pool_path, profile_path, selection_path, screening_path, destination
     return render(selection, pool, profile, seeds, seen, channel_summary(reports, skips), destination, read(screening_path))
 
 
+def status_report(pool_path=None, profile_path=None, env_file=None):
+    """Zero-network environment doctor and optional research-line dashboard (never prints secret values)."""
+    resolved = jev_rank.resolve_env_file(env_file)
+    vals = jev_rank.read_dotenv(resolved)
+    pick_val = lambda k, *al: next((jev_rank.os.environ.get(x) or vals.get(x) for x in (k, *al) if (jev_rank.os.environ.get(x) or vals.get(x))), "")
+    has_jev = bool(pick_val("TYPESAFE_API_KEY").strip())
+    jev_model = pick_val("JEV_MODEL").strip() or jev_rank.DEFAULT_MODEL
+    has_oa = bool(pick_val("OPENALEX_API_KEY").strip())
+    has_s2 = bool(pick_val("SEMANTIC_SCHOLAR_API_KEY", "S2_API_KEY").strip())
+    lines = [
+        f"环境与配置检查（零网络）：Python {sys.version.split()[0]}｜配置文件 {resolved}（{'存在' if resolved.exists() else '未创建'}）",
+        f"服务就绪：Jev={'已配置（' + jev_model + '）' if has_jev else '未配置（需设置 TYPESAFE_API_KEY 或显式用 --mode basic --reason）'}｜OpenAlex Key={'已配置' if has_oa else '未配置（可用公开额度）'}｜S2 Key={'已配置' if has_s2 else '未配置（s2 推荐通道将自动跳过）'}",
+    ]
+    if pool_path or profile_path:
+        if not (pool_path and profile_path):
+            raise ValueError("查看研究线水位须同时提供 --pool 与 --profile")
+        pool, profile, seeds, seen = context(pool_path, profile_path)
+        used = seeds | set().union(*(fetch.identity_keys(x) for x in seen))
+        active = [p for p in pool if not (fetch.identity_keys(p) & used)]
+        elig = [p for p in active if not p.get("is_retracted") and not p.get("metadata_conflict") and not jev_rank.eligibility(p)]
+        need_enrich = sum(1 for p in active if p.get("doi") and (not (p.get("abstract") or "").strip() or str(p.get("abstract_language") or "").lower() != "en"))
+        prev = _previously_evaluated_ids(Path(pool_path).parent)
+        fresh_elig = sum(1 for p in elig if p["id"] not in prev)
+        up_cnt = sum(1 for s in seen if isinstance(s.get("feedback"), list) and s["feedback"] and s["feedback"][-1].get("value") == "up")
+        dn_cnt = sum(1 for s in seen if isinstance(s.get("feedback"), list) and s["feedback"] and s["feedback"][-1].get("value") == "down")
+        window = (profile.get("selection_policy") or {}).get("recent_since") or "未指定"
+        lines.append(f"研究线：{profile['line_name']}｜时间窗起点 {window}｜种子标识 {len(seeds)}｜已推送 {len(seen)}（👍 {up_cnt} / 👎 {dn_cnt}）")
+        lines.append(f"候选池：总计 {len(pool)}｜未推活跃 {len(active)}｜Jev 合格 {len(elig)}（其中尚未评估新作 {fresh_elig}）｜待补摘要/语种 {need_enrich}"
+                     + ("（建议先运行 fetch.py enrich）" if need_enrich else ""))
+    return "\n".join(lines)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("status", "doctor"):
+        st = sub.add_parser(name)
+        st.add_argument("--pool")
+        st.add_argument("--profile")
+        st.add_argument("--env-file")
     for name in ("prerank", "screen", "validate", "render", "deliver", "register"):
         command = sub.add_parser(name)
         command.add_argument("--pool", required=True)
@@ -372,6 +459,7 @@ def main(argv=None):
             command.add_argument("--limit", type=int, default=40)
             command.add_argument("--concurrency", type=int, default=jev_rank.DEFAULT_CONCURRENCY)
             command.add_argument("--max-input-tokens", type=int)
+            command.add_argument("--fresh", action="store_true", help="仅评估尚未在往期完整 rank-run 中评估过的新候选")
             command.add_argument("--plan-only", action="store_true")
             command.add_argument("--env-file")
         if name == "prerank": command.add_argument("--top", type=int, default=40)
@@ -384,9 +472,11 @@ def main(argv=None):
             command.add_argument("--raw-dir")
     args = parser.parse_args(argv)
     try:
-        if args.command == "screen":
+        if args.command in {"status", "doctor"}:
+            print(status_report(args.pool, args.profile, args.env_file))
+        elif args.command == "screen":
             path = screen(args.pool, args.profile, args.out, args.mode, args.reason, args.limit, args.plan_only, args.env_file,
-                          concurrency=args.concurrency, max_input_tokens=args.max_input_tokens)
+                          concurrency=args.concurrency, max_input_tokens=args.max_input_tokens, fresh=args.fresh)
             print(f"已生成 {path}")
         elif args.command == "prerank":
             if args.top < 1: raise ValueError("--top 须为正整数")

@@ -232,11 +232,34 @@ def pick_evidence(pick, packet, *, record_map=None, pool_by_id=None):
     return result
 
 
+def _card_meta_line(src):
+    venue = src.get("venue") or "刊名未知"
+    date = src.get("publication_date") or (f"{src['year']}（仅年份）" if src.get("year") else "日期未知")
+    dtype = src.get("type") or "type未知"
+    channels = ", ".join(str(c) for c in (src.get("channels") or [src.get("channel")]) if c)
+    cites = ", ".join(str(s) for s in (src.get("cites_seeds") or [src.get("cites_seed")]) if s)
+    parts = [venue, date, f"类型 {dtype}"]
+    if channels: parts.append(f"通道 {channels}")
+    if cites: parts.append(f"施引种子 {cites}")
+    return "书目与来源：" + "｜".join(parts) + "。"
+
+
 def review_markdown(packet, pool=None, *, seeds=None, seen=None):
     text = ["# Bear Paper Pick 筛选审阅", "", summary(packet, pool=pool, seeds=seeds, seen=seen), "",
             "按下面的顺序审阅。最终选择仅填写候选 ID、层、理由和必要的复核说明；Jev 分数不代表论文质量。", ""]
-    if pool:
-        pool_map = {p["id"]: p for p in pool if isinstance(p, dict) and p.get("id")}
+    if seen:
+        fb_rows = []
+        for entry in seen:
+            fb_list = entry.get("feedback") if isinstance(entry, dict) else None
+            if isinstance(fb_list, list) and fb_list and isinstance(fb_list[-1], dict):
+                last = fb_list[-1]
+                icon = "👍" if last.get("value") == "up" else "👎"
+                note = f" — {last['note']}" if last.get("note") else ""
+                fb_rows.append(f"- {icon} {entry.get('id')}：{entry.get('title') or ''}{note}")
+        if fb_rows:
+            text.extend(["## 历史反馈参考（仅作审阅参考，未自动改写画像）", "", *fb_rows[-10:], ""])
+    pool_map = {p["id"]: p for p in pool if isinstance(p, dict) and p.get("id")} if pool else {}
+    if pool_map:
         _, groups, external = in_pool_version_groups(pool)
         if groups or external:
             text.extend(["## 版本血统提示", ""])
@@ -249,15 +272,38 @@ def review_markdown(packet, pool=None, *, seeds=None, seen=None):
             text.append("")
     if packet["mode"] == "jev":
         record_map = records(packet)
-        pool_by_id = {p["id"]: p for p in pool} if pool is not None else None
+        pool_by_id = pool_map or None
         for record in packet["jev_run"]["records"]:
             card = record["candidate_card"]
-            text.extend([f"## {card['id']}: {card['title']}", ""])
+            src = pool_map.get(card["id"], card)
+            text.extend([f"## {card['id']}: {card['title']}", "", _card_meta_line(src)])
             text.extend(pick_evidence({"id": card["id"]}, packet, record_map=record_map, pool_by_id=pool_by_id))
             text.append("")
-        for label in ("skipped", "deferred"):
-            text.extend([f"## {label}", "", json.dumps(packet["jev_run"].get(label, []), ensure_ascii=False), ""])
+        skipped_list = packet["jev_run"].get("skipped", [])
+        text.extend(["## skipped", ""])
+        if not skipped_list:
+            text.append("无。")
+        else:
+            for s in skipped_list:
+                cid = s.get("candidate_id") if isinstance(s, dict) else str(s)
+                src = pool_map.get(cid) or {}
+                meta = f"：{src.get('title')}（{src.get('venue') or '刊名未知'}，{src.get('publication_date') or src.get('year') or '日期未知'}，DOI: {src.get('doi') or '无'}）" if src.get("title") else ""
+                reasons = ", ".join(s.get("reasons") or []) if isinstance(s, dict) else ""
+                text.append(f"- {cid}{meta} — 跳过原因：{reasons}")
+        text.append("")
+        deferred_list = packet["jev_run"].get("deferred", [])
+        text.extend(["## deferred", ""])
+        if not deferred_list:
+            text.append("无。")
+        else:
+            for cid in deferred_list:
+                src = pool_map.get(cid) or {}
+                meta = f"：{src.get('title')}（{src.get('venue') or '刊名未知'}，{src.get('publication_date') or src.get('year') or '日期未知'}）" if src.get("title") else ""
+                text.append(f"- {cid}{meta}")
+        text.append("")
     else:
         for card in packet["baseline"]:
-            text.append(f"{card['id']}: {card['title']}；规则分 {card['rule_score']}")
+            src = pool_map.get(card["id"], card)
+            words = ", ".join(card.get("matched_words") or []) or "无"
+            text.extend([f"## {card['id']}: {card['title']}", "", _card_meta_line(src), f"规则分：{card['rule_score']}（命中词：{words}）。", ""])
     return "\n".join(text) + "\n"

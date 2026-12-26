@@ -390,6 +390,64 @@ class ScreeningTests(unittest.TestCase):
             ]}
             self.assertEqual(sift.validate(single_sel, pool, profile, set(), [], packet), [])
 
+    def test_reader_first_digest_rich_review_weekly_fresh_and_status_doctor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_item = candidate("W_old", publication_date="2026-05-01", venue="Old Venue", type="article", channel="search:method")
+            classic_item = candidate("W_classic", publication_date="2019-01-01", venue="Classic Conf", type="proceedings-article", channel="refs")
+            new_item = candidate("W_new", publication_date="2026-09-15", venue="NeurIPS", type="proceedings-article",
+                                 channel="cites:W0", cites_seed="W0", pdf="https://example.org/w_new.pdf")
+            skipped_item = candidate("W_noabs", publication_date="2026-09-20", venue="Nature Methods", type="article", abstract="", abstract_language=None)
+            pool, profile, _ = self.inputs(root, [old_item, classic_item, new_item, skipped_item])
+            profile["selection_policy"] = {"recent_since": "2026-09-01", "max_per_seed": 2}
+            # W1 from self.inputs is 2026-01-01 (out of window); W_new (2026-09-15) and W_classic (refs) are in-window/classic
+            fetch.write_json(profile, root / "profile.json")
+            fetch.write_json([{"id": "W_prev", "title": "Prior Paper", "date": "2026-08-20",
+                               "feedback": [{"value": "down", "date": "2026-08-21", "note": "缺少基线对比"}]}], root / "seen.json")
+
+            env_file = root / "secret.env"
+            env_file.write_text("TYPESAFE_API_KEY=super-secret-jev-token-value\nOPENALEX_API_KEY=oa-secret-value\n", encoding="utf-8")
+            status_txt = sift.status_report(root / "candidates.json", root / "profile.json", env_file=env_file)
+            self.assertIn("Jev=已配置", status_txt)
+            self.assertIn("待补摘要/语种 1", status_txt)
+            self.assertNotIn("super-secret-jev-token-value", status_txt)
+            self.assertNotIn("oa-secret-value", status_txt)
+
+            # Prerank prioritizes in-window (W_new) and classic (W_classic) over out-of-window W1 / W_old
+            top2 = [c["id"] for c in sift.prerank(pool, profile, set(), sift.read(root / "seen.json"), top=2)]
+            self.assertEqual(set(top2), {"W_new", "W_classic"})
+
+            fake = FakeClient()
+            pkt_path = self.screen(root, client=fake, limit=2)
+            rev_md = (root / "review/review.md").read_text(encoding="utf-8")
+            self.assertIn("## 历史反馈参考", rev_md)
+            self.assertIn("缺少基线对比", rev_md)
+            self.assertIn("书目与来源：NeurIPS｜2026-09-15｜类型 proceedings-article", rev_md)
+            self.assertIn("W_noabs：Title W_noabs（Nature Methods", rev_md)
+
+            # Week-2 --fresh skips W_new and W_classic already evaluated in first run
+            pool.append(candidate("W_week2", publication_date="2026-09-25", venue="ICLR", type="proceedings-article"))
+            fetch.write_json(pool, root / "candidates.json")
+            fresh_pkt = sift.read(self.screen(root, name="r-fresh", client=fake, limit=1, fresh=True))
+            self.assertEqual([r["candidate_id"] for r in fresh_pkt["jev_run"]["records"]], ["W_week2"])
+
+            # Reader-first digest: overview & layers appear BEFORE 方法与审计记录, PDF link rendered, repeated work reports merged without '。。'
+            rep1, rep2 = root / "w1.json", root / "w2.json"
+            for idx, rp in enumerate((rep1, rep2), 1):
+                fetch.write_json({"schema_version": "paper-radar-fetch-run-v1", "run_id": f"r{idx}", "created_at": "2026-09-29T00:00:00Z",
+                                  "channel": "work", "status": "complete", "returned": 1, "requests": [], "limits": []}, rp)
+            channels = sift.channel_summary([f"core={rep1}", f"core={rep2}"], ["adjacent=离线跳过。", "cross_domain=跳过。", "canonical=跳过。"])
+            sel = {"line": "test", "run_id": "ux1", "as_of": "2026-09-29",
+                   "overview": "先读第 1 篇正式会议结果，再对照经典基线。",
+                   "picks": [{"id": "W_new", "layer": "core", "why": "Direct evaluation."}]}
+            sift.render(sel, pool, profile, set(), sift.read(root / "seen.json"), channels, root / "digest-ux", sift.read(pkt_path))
+            digest_md = (root / "digest-ux/digest.md").read_text(encoding="utf-8")
+            self.assertIn("## 本期导读", digest_md)
+            self.assertIn("[开放全文/PDF](https://example.org/w_new.pdf)", digest_md)
+            self.assertIn("work（2 次）共取回 2 条", digest_md)
+            self.assertNotIn("。。", digest_md)
+            self.assertLess(digest_md.index("## 核心近邻"), digest_md.index("## 方法与审计记录"))
+
 
 if __name__ == "__main__":
     unittest.main()

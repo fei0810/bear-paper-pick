@@ -28,7 +28,7 @@ Windows 没有 fcntl，那里仍须串行。
   bibtex <id> [id...]
   pool archive <candidates.json> [--max N]        按已推、旧 search、最老 search 的顺序归档
   seen init|add|feedback|list <F> [参数]          seen.json 维护：
-      seen init F [--force] / seen add F <id> <title> [--doi DOI] / seen feedback F <id> up|down / seen list F
+      seen init F [--force] / seen add F <id> <title> [--doi DOI] / seen feedback F <id> up|down [--note 原因] / seen list F
 
 --save 规则：加载候选池文件（无则新建 []），按 id 去重；同目录有 seen.json 则剔除已推；
 每条写入 {id,doi,title,year,venue,authors,abstract,pdf,channel,cites_seed}；
@@ -658,7 +658,7 @@ def main():
     args = sys.argv[1:]
     if not args or args in (["--help"], ["-h"]): print(__doc__); return
     cmd, rest = args[0], args[1:]
-    valid_flags = {"--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--noabstract", "--verbose", "--force"}
+    valid_flags = {"--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--note", "--noabstract", "--verbose", "--force"}
     unknown = [x for x in rest if x.startswith("--") and x not in valid_flags]
     if unknown: raise UsageError("未知参数：" + ", ".join(unknown))
     def opt(n, d=None):
@@ -672,7 +672,7 @@ def main():
         except (TypeError, ValueError): raise UsageError(f"{n} 需要整数，收到 {value!r}") from None
     def words():
         out, skip_next = [], False
-        val_flags = ("--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file")
+        val_flags = ("--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--note")
         for a in rest:
             if skip_next: skip_next = False; continue
             if a in val_flags: skip_next = True; continue
@@ -919,6 +919,9 @@ def main():
             elif sub == "feedback":
                 if rest[3] not in {"up", "down"}:
                     raise UsageError("feedback 只能是 up 或 down")
+                note = opt("--note")
+                if note is not None and not note.strip():
+                    raise UsageError("--note 不能为空字符串")
                 with locked(path):
                     data = load_list(path, "seen.json"); hit = False
                     for e in data:
@@ -926,7 +929,9 @@ def main():
                             prior = e.get("feedback")
                             if not isinstance(prior, list):
                                 prior = [] if prior is None else [{"value": prior, "date": e.get("date"), "legacy": True}]
-                            prior.append({"value": rest[3], "date": datetime.date.today().isoformat()})
+                            entry_fb = {"value": rest[3], "date": datetime.date.today().isoformat()}
+                            if note: entry_fb["note"] = note.strip()
+                            prior.append(entry_fb)
                             e["feedback"] = prior
                             hit = True
                     if not hit:
@@ -935,9 +940,12 @@ def main():
             elif sub == "list":
                 for e in load_list(path, "seen.json"):
                     feedback = e.get("feedback")
+                    note_txt = ""
                     if isinstance(feedback, list):
-                        feedback = feedback[-1].get("value") if feedback else "-"
-                    print(f"{feedback or '-'}\t{e.get('id', '-')}\t{e.get('title', '')[:60]}")
+                        last = feedback[-1] if feedback else {}
+                        feedback = last.get("value") if isinstance(last, dict) else "-"
+                        note_txt = f"\t{last['note']}" if isinstance(last, dict) and last.get("note") else ""
+                    print(f"{feedback or '-'}\t{e.get('id', '-')}\t{e.get('title', '')[:60]}{note_txt}")
         else:
             raise UsageError(f"未知子命令 {cmd!r}；运行 fetch.py 不带参数查看用法")
     except (urllib.error.HTTPError, UpstreamError) + NETWORK_ERRORS as error:
