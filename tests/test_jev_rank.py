@@ -233,6 +233,160 @@ class JevRankTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "第 2 行损坏"):
                 jev_rank.load_run_jsonl(corrupt_mid)
 
+    def test_lifo_pool_reuses_keepalive_recovers_disconnect_and_closes_all_sockets(self):
+        import http.client
+        created = []
+
+        class FakeResp:
+            def __init__(self, status, body, headers=None, will_close=False):
+                self.status = status
+                self._raw = json.dumps(body).encode("utf-8")
+                self._headers = headers or {}
+                self.will_close = will_close
+
+            def read(self):
+                return self._raw
+
+            def getheader(self, name):
+                return self._headers.get(name)
+
+        class FakeConn:
+            def __init__(self, fail_on_reuse=False):
+                self.closed = False
+                self.sock = object()
+                self.calls = 0
+                self.fail_on_reuse = fail_on_reuse
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+            def request(self, method, path, body=None, headers=None):
+                self.calls += 1
+                if self.fail_on_reuse and self.calls == 2:
+                    raise http.client.RemoteDisconnected("idle keep-alive closed")
+                self._last_body = json.loads(body.decode("utf-8"))
+
+            def getresponse(self):
+                ans = FakeClient().answers_for(self._last_body["state"], self._last_body["questions"])
+                return FakeResp(200, {"model": "jev-1.13.0", "answers": ans, "usage": {"input_tokens": 12, "output_tokens": 3}})
+
+        def factory(host, port, timeout, ctx):
+            conn = FakeConn(fail_on_reuse=(len(created) == 0))
+            created.append(conn)
+            return conn
+
+        with self.assertRaises(jev_rank.ConfigError):
+            jev_rank.JevClient(CONFIG, concurrency=5)
+        with jev_rank.JevClient(CONFIG, concurrency=1, conn_factory=factory) as client:
+            state, questions = jev_rank.smoke_state_and_questions()
+            _, m1 = client.evaluate(state, questions)
+            # Second call hits RemoteDisconnected on reused conn #0, transparently opens conn #1 without failing
+            _, m2 = client.evaluate(state, questions)
+            # Third call reuses conn #1 cleanly
+            _, m3 = client.evaluate(state, questions)
+            self.assertFalse(m1["connection_reused"])
+            self.assertFalse(m2["connection_reused"])
+            self.assertTrue(m3["connection_reused"])
+        self.assertEqual(len(created), 2)
+        self.assertTrue(all(c.closed for c in created))
+
+    def test_429_honors_retry_after_and_degrades_concurrency_to_serial_without_suicide(self):
+        import threading
+        import time as _time
+        lock = threading.Lock()
+        in_flight = [0]
+        peak_after_429 = [0]
+        saw_429 = [False]
+        delays = []
+        created = []
+
+        class FakeResp:
+            def __init__(self, status, body, retry_after=None):
+                self.status = status
+                self._raw = json.dumps(body).encode("utf-8")
+                self._ra = retry_after
+                self.will_close = status != 200
+
+            def read(self):
+                return self._raw
+
+            def getheader(self, name):
+                return self._ra if name == "Retry-After" else None
+
+        class FakeConn:
+            def __init__(self):
+                self.closed = False
+                self.sock = object()
+
+            def close(self):
+                self.closed = True
+                self.sock = None
+
+            def request(self, method, path, body=None, headers=None):
+                self._body = json.loads(body.decode("utf-8"))
+
+            def getresponse(self):
+                with lock:
+                    degraded_at_entry = client.active_concurrency_limit == 1
+                    in_flight[0] += 1
+                    if degraded_at_entry:
+                        peak_after_429[0] = max(peak_after_429[0], in_flight[0])
+                    first_rate_limit = not saw_429[0] and self._body["state"]["candidate"]["id"] == "W1"
+                    if first_rate_limit:
+                        saw_429[0] = True
+                try:
+                    _time.sleep(0.01)
+                    if first_rate_limit:
+                        return FakeResp(429, {"error": "rate_limited"}, retry_after="3.5")
+                    ans = FakeClient().answers_for(self._body["state"], self._body["questions"])
+                    return FakeResp(200, {"model": "jev-1.13.0", "answers": ans, "usage": {"input_tokens": 100, "output_tokens": 10}})
+                finally:
+                    with lock:
+                        in_flight[0] -= 1
+
+        def factory(host, port, timeout, ctx):
+            c = FakeConn()
+            with lock:
+                created.append(c)
+            return c
+
+        items = [candidate(f"W{i}") for i in range(1, 9)]
+        with tempfile.TemporaryDirectory() as directory:
+            with jev_rank.JevClient(CONFIG, concurrency=4, sleeper=delays.append, conn_factory=factory) as client:
+                run, path = jev_rank.run_rank(CONFIG, PROFILE, items, directory, limit=6, client=client)
+                self.assertEqual(client.active_concurrency_limit, 1)
+                jsonl_records = jev_rank.load_run_jsonl(path.with_suffix(".jsonl"))
+        self.assertEqual(delays, [3.5])
+        self.assertEqual([r["candidate_id"] for r in run["records"]], [f"W{i}" for i in range(1, 7)])
+        self.assertEqual(run["deferred"], ["W7", "W8"])
+        self.assertEqual(len(jsonl_records), 6)
+        self.assertEqual(peak_after_429[0], 1)
+        self.assertTrue(all(c.closed for c in created))
+
+    def test_token_budget_atomically_defers_overflow_under_concurrency(self):
+        items = [candidate(f"W{i}") for i in range(1, 6)]
+        sample_card = jev_rank.public_candidate_card(items[0])
+        one_est = jev_rank._estimate_input_tokens(
+            {"data_scope": jev_rank.ALLOWED_SCOPE, "profile": jev_rank.remote_profile_context(PROFILE), "candidate": jev_rank.remote_card(sample_card)},
+            jev_rank.questions_for(PROFILE, sample_card), "jev-1.13.0",
+        )
+
+        class ConcurrentFake(FakeClient):
+            concurrency = 4
+
+            def evaluate(self, state, questions):
+                resp, meta = super().evaluate(state, questions)
+                resp["usage"]["input_tokens"] = one_est
+                return resp, meta
+
+        fake = ConcurrentFake()
+        with tempfile.TemporaryDirectory() as directory:
+            run, _ = jev_rank.run_rank(CONFIG, PROFILE, items, directory, client=fake, max_input_tokens=one_est * 2)
+        self.assertEqual(len(fake.calls), 2)
+        self.assertEqual(len(run["records"]), 2)
+        self.assertEqual(len(run["deferred"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

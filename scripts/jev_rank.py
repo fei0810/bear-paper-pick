@@ -24,20 +24,7 @@ Exit codes: 0 ok; 3 TypeSafe failed after retries; 64 configuration error;
 65 input file or data validation error. A failed rank still writes the records
 it finished as a "failed_partial" run.
 """
-import argparse
-import datetime as dt
-import hashlib
-import json
-import math
-import os
-import re
-import socket
-import sys
-import tempfile
-import time
-import urllib.error
-import urllib.request
-import uuid
+import argparse, concurrent.futures, datetime as dt, hashlib, http.client, json, math, os, queue, re, socket, ssl, sys, tempfile, threading, time, urllib.error, urllib.parse, urllib.request, uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -126,44 +113,160 @@ def load_config(env_file=None, environ=None):
             "min_confidence": min_confidence, "env_file": str(env_file)}
 
 
+DEFAULT_CONCURRENCY = 4
+MAX_CONCURRENCY = 4
+DISCONNECT_ERRORS = (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError)
+
+
+def _retry_delay(attempt, retry_after=None):
+    if retry_after is not None:
+        try: return max(0.0, min(float(retry_after), 60.0))
+        except ValueError: pass
+    return float(min(2 ** (attempt - 1), 10))
+
+
 class JevClient:
-    def __init__(self, config, timeout=40, retries=2, opener=None, sleeper=None):
-        self.config = config
-        self.timeout = timeout
-        self.retries = retries
-        self.opener = opener or urllib.request.urlopen
-        self.sleeper = sleeper or time.sleep
+    def __init__(self, config, timeout=40, retries=2, opener=None, sleeper=None, concurrency=DEFAULT_CONCURRENCY, conn_factory=None):
+        if not isinstance(concurrency, int) or isinstance(concurrency, bool) or not 1 <= concurrency <= MAX_CONCURRENCY:
+            raise ConfigError(f"concurrency 须在 1 到 {MAX_CONCURRENCY} 之间")
+        self.config, self.timeout, self.retries = config, timeout, retries
+        self.opener, self.sleeper, self.concurrency = opener, sleeper or time.sleep, concurrency
+        parsed = urllib.parse.urlsplit(API_BASE)
+        self._host, self._port, self._base_path = parsed.hostname or "api.typesafe.ai", parsed.port or 443, parsed.path.rstrip("/")
+        self._ssl_ctx = ssl.create_default_context()
+        self._conn_factory = conn_factory or (lambda h, p, to, ctx: http.client.HTTPSConnection(h, p, timeout=to, context=ctx))
+        self._pool = queue.LifoQueue()
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._closed, self._active, self._active_limit, self._cooling = False, 0, concurrency, 0
+
+    @property
+    def active_concurrency_limit(self):
+        with self._lock: return self._active_limit
+
+    def __enter__(self): return self
+    def __exit__(self, *exc): self.close()
+
+    @staticmethod
+    def _safe_close(conn):
+        if conn is not None:
+            try: conn.close()
+            except Exception: pass
+
+    def close(self):
+        with self._lock: self._closed = True
+        while True:
+            try: self._safe_close(self._pool.get_nowait())
+            except queue.Empty: break
+
+    def _checkout(self):
+        while True:
+            try: conn = self._pool.get_nowait()
+            except queue.Empty: return self._conn_factory(self._host, self._port, self.timeout, self._ssl_ctx), False
+            if not getattr(conn, "closed", False) and getattr(conn, "sock", True) is not None:
+                return conn, True
+            self._safe_close(conn)
+
+    def _checkin(self, conn):
+        with self._lock: closed = self._closed
+        self._safe_close(conn) if closed else self._pool.put(conn)
+
+    def _acquire_slot(self):
+        with self._cond:
+            while self._active >= self._active_limit or self._cooling > 0:
+                self._cond.wait()
+            self._active += 1
+
+    def _release_slot(self, *, degrade=False):
+        with self._cond:
+            self._active -= 1
+            if degrade: self._active_limit = 1
+            self._cond.notify_all()
+
+    def _release_and_backoff(self, delay, *, degrade=False):
+        with self._cond:
+            self._active -= 1
+            if degrade: self._active_limit = 1
+            self._cooling += 1
+            self._cond.notify_all()
+        try:
+            self.sleeper(delay)
+        finally:
+            with self._cond:
+                self._cooling -= 1
+                self._cond.notify_all()
+
+    def _send_pooled(self, method, path, data, headers):
+        conn, reused = self._checkout()
+        try:
+            conn.request(method, self._base_path + path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+        except DISCONNECT_ERRORS:
+            self._safe_close(conn)
+            if not reused: raise
+            conn, reused = self._conn_factory(self._host, self._port, self.timeout, self._ssl_ctx), False
+            try:
+                conn.request(method, self._base_path + path, body=data, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+            except Exception:
+                self._safe_close(conn); raise
+        except Exception:
+            self._safe_close(conn); raise
+        if 200 <= resp.status < 300 and not getattr(resp, "will_close", False):
+            self._checkin(conn)
+        else:
+            self._safe_close(conn)
+        retry_after = (resp.getheader("Retry-After") if hasattr(resp, "getheader")
+                       else (resp.headers.get("Retry-After") if getattr(resp, "headers", None) else None))
+        return resp.status, raw, retry_after, reused
 
     def request(self, method, path, body=None):
         data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
         headers = {"Authorization": f"Bearer {self.config['api_key']}", "Accept": "application/json"}
-        if data is not None:
-            headers["Content-Type"] = "application/json"
-        request = urllib.request.Request(API_BASE + path, data=data, headers=headers, method=method)
-        attempts = 0
-        started = time.monotonic()
+        if data is not None: headers["Content-Type"] = "application/json"
+        attempts, started = 0, time.monotonic()
         while True:
+            slot_held = False
+            http_failure = None
             try:
-                with self.opener(request, timeout=self.timeout) as response:
-                    payload = json.load(response)
-                return payload, {"attempts": attempts + 1, "latency_ms": round((time.monotonic() - started) * 1000)}
+                self._acquire_slot()
+                slot_held = True
+                if self.opener is not None:
+                    req = urllib.request.Request(API_BASE + path, data=data, headers=headers, method=method)
+                    with self.opener(req, timeout=self.timeout) as response:
+                        payload = json.load(response)
+                    return payload, {"attempts": attempts + 1, "latency_ms": round((time.monotonic() - started) * 1000)}
+                status, raw, retry_after, reused = self._send_pooled(method, path, data, headers)
+                if 200 <= status < 300:
+                    try: payload = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+                        raise ApiError(None, "TypeSafe API 的响应无法解析") from error
+                    return payload, {"attempts": attempts + 1, "latency_ms": round((time.monotonic() - started) * 1000), "connection_reused": reused}
+                http_failure = (status, retry_after)
             except urllib.error.HTTPError as error:
-                attempts += 1
-                if error.code not in RETRYABLE_STATUS or attempts > self.retries:
-                    raise ApiError(error.code, f"TypeSafe API 返回 HTTP {error.code}") from error
-                retry_after = error.headers.get("Retry-After") if error.headers else None
-                try:
-                    delay = max(0, min(float(retry_after), 10)) if retry_after else min(2 ** (attempts - 1), 10)
-                except ValueError:
-                    delay = min(2 ** (attempts - 1), 10)
-                self.sleeper(delay)
-            except (socket.timeout, TimeoutError, urllib.error.URLError, ConnectionError) as error:
+                http_failure = (error.code, error.headers.get("Retry-After") if error.headers else None)
+            except (socket.timeout, TimeoutError, urllib.error.URLError, ConnectionError, ssl.SSLError, http.client.HTTPException) as error:
                 attempts += 1
                 if attempts > self.retries:
                     raise ApiError(None, "TypeSafe API 在有限重试后仍无法连接或超时") from error
-                self.sleeper(min(2 ** (attempts - 1), 10))
+                slot_held = False
+                self._release_and_backoff(_retry_delay(attempts), degrade=False)
+                continue
             except (json.JSONDecodeError, OSError) as error:
                 raise ApiError(None, "TypeSafe API 的响应无法解析") from error
+            finally:
+                if slot_held and http_failure is None:
+                    self._release_slot()
+            status, retry_after = http_failure
+            attempts += 1
+            if status not in RETRYABLE_STATUS or attempts > self.retries:
+                if slot_held:
+                    self._release_slot(degrade=(status in RETRYABLE_STATUS))
+                raise ApiError(status, f"TypeSafe API 返回 HTTP {status}")
+            slot_held = False
+            self._release_and_backoff(_retry_delay(attempts, retry_after), degrade=True)
 
     def list_models(self):
         return self.request("GET", "/models")
@@ -187,24 +290,18 @@ def validate_answer_response(response, question_ids):
 
 
 def smoke_state_and_questions():
-    state = {
-        "data_scope": ALLOWED_SCOPE,
-        "candidate": {
-            "id": "paper-radar-smoke-abstract",
-            "title": "Synthetic public test record",
-            "abstract": "This English test abstract describes a reproducible screening workflow. It contains no user material, full text, or private data.",
+    state = {"data_scope": ALLOWED_SCOPE, "candidate": {
+        "id": "paper-radar-smoke-abstract", "title": "Synthetic public test record",
+        "abstract": "This English test abstract describes a reproducible screening workflow. It contains no user material, full text, or private data.",
+    }}
+    questions = {"english_abstract_status": {
+        "type": "choice",
+        "instructions": "Is `candidate.abstract` usable as an English abstract for preliminary semantic triage? Do not infer any scientific fact beyond the provided text.",
+        "criteria": {
+            "english_usable": "It is clearly English and contains enough text for a bounded abstract-level triage.",
+            "not_usable": "It is missing, not English, or too limited for abstract-level triage.",
         },
-    }
-    questions = {
-        "english_abstract_status": {
-            "type": "choice",
-            "instructions": "Is `candidate.abstract` usable as an English abstract for preliminary semantic triage? Do not infer any scientific fact beyond the provided text.",
-            "criteria": {
-                "english_usable": "It is clearly English and contains enough text for a bounded abstract-level triage.",
-                "not_usable": "It is missing, not English, or too limited for abstract-level triage.",
-            },
-        }
-    }
+    }}
     return state, questions
 
 
@@ -214,31 +311,26 @@ def audit_path(out_dir, prefix):
 
 
 def run_smoke(config, out_dir, client=None):
-    client = client or JevClient(config)
-    state, questions = smoke_state_and_questions()
-    models, models_meta = client.list_models()
-    response, eval_meta = client.evaluate(state, questions)
+    own_client = client is None
+    client = client or JevClient(config, concurrency=1)
+    try:
+        state, questions = smoke_state_and_questions()
+        models, models_meta = client.list_models()
+        response, eval_meta = client.evaluate(state, questions)
+    finally:
+        if own_client and hasattr(client, "close"): client.close()
     validate_answer_response(response, questions.keys())
     problems = answer_problems(response["answers"], questions)
     if problems or response["model"] != config["model"]:
         raise ValueError("smoke 响应不满足固定模型与 typed answer 契约")
     record = {
-        "schema_version": "paper-radar-jev-smoke-v1",
-        "run_id": str(uuid.uuid4()),
-        "created_at": utc_now(),
-        "configuration": {
-            "model_requested": config["model"],
-            "mode": config["mode"],
-            "external_send_scope": config["scope"],
-            "credential_source": "environment" if os.environ.get("TYPESAFE_API_KEY") else "dotenv",
-        },
+        "schema_version": "paper-radar-jev-smoke-v1", "run_id": str(uuid.uuid4()), "created_at": utc_now(),
+        "configuration": {"model_requested": config["model"], "mode": config["mode"], "external_send_scope": config["scope"],
+                          "credential_source": "environment" if os.environ.get("TYPESAFE_API_KEY") else "dotenv"},
         "input_fingerprint": json_fingerprint({"state": state, "questions": questions, "model": config["model"]}),
         "sent_scope": "synthetic_english_abstract_only",
-        "models_endpoint": {
-            "status": "ok",
-            "model_names": [item.get("name") for item in models.get("models", []) if isinstance(item, dict) and isinstance(item.get("name"), str)],
-            "transport": models_meta,
-        },
+        "models_endpoint": {"status": "ok", "transport": models_meta,
+                            "model_names": [item.get("name") for item in models.get("models", []) if isinstance(item, dict) and isinstance(item.get("name"), str)]},
         "result": {"model": response["model"], "answers": response["answers"], "usage": response["usage"], "transport": eval_meta},
     }
     path = audit_path(out_dir, "smoke")
@@ -294,16 +386,11 @@ def public_candidate_card(candidate):
     if not sentences:
         raise ValueError(f"候选 {paper_id} 的 abstract 无可用句子")
     return {
-        "id": paper_id,
-        "doi": str(candidate.get("doi") or "").strip() or None,
-        "title": title,
-        "year": candidate.get("year"),
-        "venue": candidate.get("venue"),
-        "abstract": abstract,
-        "abstract_language": abstract_language,
+        "id": paper_id, "doi": str(candidate.get("doi") or "").strip() or None,
+        "title": title, "year": candidate.get("year"), "venue": candidate.get("venue"),
+        "abstract": abstract, "abstract_language": abstract_language,
         "abstract_sentences": [{"id": f"s{index + 1}", "text": sentence} for index, sentence in enumerate(sentences)],
-        "channel": candidate.get("channel"),
-        "cites_seed": candidate.get("cites_seed"),
+        "channel": candidate.get("channel"), "cites_seed": candidate.get("cites_seed"),
         "hard_risk": "missing_or_unverified_public_metadata" if not candidate.get("doi") else None,
     }
 
@@ -330,18 +417,10 @@ def questions_for(profile, card):
         "fit": {
             "type": "score",
             "instructions": "Rate direct fit to `profile` using only `candidate`. This is not a paper-quality score.",
-            "criteria": [
-                "0: no supported fit or insufficient information",
-                "1: weak or indirect fit",
-                "2: clear useful fit",
-                "3: direct, high-value fit to a defined positive axis",
-            ],
+            "criteria": ["0: no supported fit or insufficient information", "1: weak or indirect fit",
+                         "2: clear useful fit", "3: direct, high-value fit to a defined positive axis"],
         },
-        "match_axis": {
-            "type": "choice",
-            "instructions": "Which one positive profile axis is best supported by `candidate`? Choose none when no axis is supported.",
-            "criteria": axis_criteria,
-        },
+        "match_axis": {"type": "choice", "instructions": "Which one positive profile axis is best supported by `candidate`? Choose none when no axis is supported.", "criteria": axis_criteria},
         "negative_conflict": {
             "type": "noul",
             "instructions": {"question": "Does `candidate` materially conflict with any configured negative profile axis?", "negative_axes": negative},
@@ -350,57 +429,36 @@ def questions_for(profile, card):
         "evidence_readiness": {
             "type": "choice",
             "instructions": "Is the English abstract sufficient for a limited recommendation rationale? This does not verify methods, results, identities, or factual claims.",
-            "criteria": {
-                "abstract_enough": "The abstract supports only a bounded relevance statement.",
-                "needs_full_text": "The candidate may be relevant, but the required rationale needs source text beyond the abstract.",
-                "insufficient": "The abstract does not support a relevance statement.",
-            },
+            "criteria": {"abstract_enough": "The abstract supports only a bounded relevance statement.",
+                         "needs_full_text": "The candidate may be relevant, but the required rationale needs source text beyond the abstract.",
+                         "insufficient": "The abstract does not support a relevance statement."},
         },
-        "support_sentence": {
-            "type": "choice",
-            "instructions": "Choose the one sentence option from `candidate.abstract` that best supports the bounded relevance decision. Choose none if no sentence does.",
-            "criteria": sentences,
-        },
+        "support_sentence": {"type": "choice", "instructions": "Choose the one sentence option from `candidate.abstract` that best supports the bounded relevance decision. Choose none if no sentence does.", "criteria": sentences},
     }
 
 
 def questions_for_v1(profile, card):
     questions = questions_for(profile, card)
-    questions["support_sentence"] = {
-        **questions["support_sentence"],
-        "instructions": "Choose the one sentence from `candidate.abstract_sentences` that best supports the bounded relevance decision. Choose none if no sentence does.",
-    }
+    questions["support_sentence"] = {**questions["support_sentence"], "instructions": "Choose the one sentence from `candidate.abstract_sentences` that best supports the bounded relevance decision. Choose none if no sentence does."}
     questions["analogy_status"] = {
         "type": "choice",
         "instructions": "Assess only whether `candidate` exposes a potentially transferable research structure. This never authorizes automatic cross-domain recommendation.",
-        "criteria": {
-            "direct": "A comparable structure is directly visible in the abstract.",
-            "adapt": "There may be an analogy, but domain adaptation is essential.",
-            "not_analogy": "No comparable structure is supported.",
-            "insufficient": "The abstract cannot support this judgment.",
-        },
+        "criteria": {"direct": "A comparable structure is directly visible in the abstract.", "adapt": "There may be an analogy, but domain adaptation is essential.",
+                     "not_analogy": "No comparable structure is supported.", "insufficient": "The abstract cannot support this judgment."},
     }
     questions["transfer_boundary"] = {
         "type": "choice",
         "instructions": "If an analogy exists, which transfer boundary is supported by the abstract? This is a review routing signal, not a factual conclusion.",
-        "criteria": {
-            "direct_borrow": "The abstract supports considering a directly analogous approach.",
-            "needs_adaptation": "The abstract supports an analogy but leaves material adaptation work.",
-            "do_not_transfer": "The abstract does not support transfer.",
-            "insufficient": "The abstract cannot support a transfer boundary.",
-        },
+        "criteria": {"direct_borrow": "The abstract supports considering a directly analogous approach.", "needs_adaptation": "The abstract supports an analogy but leaves material adaptation work.",
+                     "do_not_transfer": "The abstract does not support transfer.", "insufficient": "The abstract cannot support a transfer boundary."},
     }
     return questions
 
 
 def remote_profile_context(profile):
     """Keep line names, seeds, layer targets and local history out of the remote request."""
-    return {
-        "positive_axes": profile["positive_axes"],
-        "negative_axes": profile["negative_axes"],
-        "logical_form": profile["logical_form"],
-        "language": profile["language"],
-    }
+    return {"positive_axes": profile["positive_axes"], "negative_axes": profile["negative_axes"],
+            "logical_form": profile["logical_form"], "language": profile["language"]}
 
 
 def finite_number(value, low, high):
@@ -444,29 +502,43 @@ def cache_path(out_dir, fingerprint):
     return Path(out_dir) / "cache" / f"{fingerprint}.json"
 
 
-def cached_or_evaluate(client, out_dir, state, questions):
-    """返回 (response, transport, fingerprint, problems)。有问题的响应不写缓存，旧缓存有问题则重新请求。"""
-    fingerprint = json_fingerprint({"state": state, "questions": questions, "model": client.config["model"]})
+def read_cached_response(out_dir, model, state, questions):
+    fingerprint = json_fingerprint({"state": state, "questions": questions, "model": model})
     path = cache_path(out_dir, fingerprint)
     if path.exists():
         try:
-            with path.open(encoding="utf-8") as handle:
-                response = json.load(handle)
+            response = json.loads(path.read_text(encoding="utf-8"))
             validate_answer_response(response, questions.keys())
             problems = answer_problems(response["answers"], questions)
-            if not problems and response["model"] == client.config["model"]:
+            if not problems and response["model"] == model:
                 return response, {"attempts": 0, "latency_ms": 0, "cache_hit": True}, fingerprint, problems
         except (OSError, ValueError, TypeError):
             pass  # A damaged cache is disposable; input files are not.
-    response, transport = client.evaluate(state, questions)
+    return None, None, fingerprint, None
+
+
+def cached_or_evaluate(client, out_dir, state, questions, *, quota=None):
+    """返回 (response, transport, fingerprint, problems) 或在超出 token 预算时返回 None。"""
+    cached, transport, fingerprint, problems = read_cached_response(out_dir, client.config["model"], state, questions)
+    if cached is not None:
+        return cached, transport, fingerprint, problems
+    est = _estimate_input_tokens(state, questions, client.config["model"]) if quota else 0
+    if quota and not quota.reserve_tokens(est):
+        return None
+    try:
+        response, transport = client.evaluate(state, questions)
+    except BaseException:
+        if quota: quota.settle_tokens(est, None)
+        raise
+    if quota:
+        quota.settle_tokens(est, (response.get("usage") if isinstance(response, dict) else None or {}).get("input_tokens"))
     validate_answer_response(response, questions.keys())
     problems = answer_problems(response["answers"], questions)
     if response["model"] != client.config["model"]:
         problems.append("response_model_mismatch")
     if not problems:
-        write_json(response, path)
-    transport = {**transport, "cache_hit": False}
-    return response, transport, fingerprint, problems
+        write_json(response, cache_path(out_dir, fingerprint))
+    return response, {**transport, "cache_hit": False}, fingerprint, problems
 
 
 def decision_from(answers, problems, min_confidence=None):
@@ -582,41 +654,112 @@ def load_run_jsonl(path):
     return records
 
 
-def run_rank(config, profile, candidates, out_dir, limit=None, client=None, seen=None):
-    items, skipped, deferred = preflight(profile, candidates, out_dir, limit, seen)
+class _QuotaGate:
+    """Thread-safe atomic request & input-token reservation prior to concurrent submission."""
+    def __init__(self, max_requests=None, max_input_tokens=None):
+        self._lock = threading.Lock()
+        self._rem_req, self._max_tok = max_requests, max_input_tokens
+        self.reserved_tokens = self.unknown_tokens = 0
+
+    def reserve_request(self):
+        with self._lock:
+            if self._rem_req is not None and self._rem_req < 1: return False
+            if self._rem_req is not None: self._rem_req -= 1
+            return True
+
+    def reserve_tokens(self, est):
+        if self._max_tok is None: return True
+        with self._lock:
+            if self.reserved_tokens + est > self._max_tok: return False
+            self.reserved_tokens += est
+            return True
+
+    def settle_tokens(self, est, actual):
+        if self._max_tok is None: return
+        with self._lock:
+            if isinstance(actual, int) and not isinstance(actual, bool) and actual >= 0:
+                self.reserved_tokens = max(0, self.reserved_tokens - est + actual)
+            else:
+                self.unknown_tokens += est
+
+
+def _estimate_input_tokens(state, questions, model):
+    return max(1, (len(json.dumps({"state": state, "model": model, "questions": questions}, ensure_ascii=False).encode("utf-8")) + 2) // 3)
+
+
+def run_rank(config, profile, candidates, out_dir, limit=None, client=None, seen=None, *, max_input_tokens=None):
+    if max_input_tokens is not None and (not isinstance(max_input_tokens, int) or isinstance(max_input_tokens, bool) or max_input_tokens < 1):
+        raise ValueError("max_input_tokens 必须为正整数")
+    all_eligible, skipped, _ = preflight(profile, candidates, out_dir, None, seen)
+    quota = _QuotaGate(max_requests=limit, max_input_tokens=max_input_tokens)
+    scheduled, deferred = [], []
+    for candidate in all_eligible:
+        scheduled.append(candidate) if quota.reserve_request() else deferred.append(candidate["id"])
+    own_client = client is None
     client = client or JevClient(config)
-    records = []
+    records, order_index, budget_deferred = [], {}, []
     path = audit_path(out_dir, "rank-run")
     jsonl_path = path.with_suffix(".jsonl")
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
     run = _rank_run(config, profile, records, skipped, "running")
     run["deferred"] = deferred
-    current_id = None
+    if max_input_tokens is not None: run["configuration"]["max_input_tokens"] = max_input_tokens
+    stream_lock, stop_event = threading.Lock(), threading.Event()
+    first_failure = [None, None]
+    workers = max(1, min(int(getattr(client, "concurrency", 1)), MAX_CONCURRENCY, max(1, len(scheduled))))
     try:
         with jsonl_path.open("a", encoding="utf-8") as stream:
-            for candidate in items:
-                current_id = candidate["id"]
-                card = public_candidate_card(candidate)
-                state = {"data_scope": config["scope"], "profile": remote_profile_context(profile), "candidate": remote_card(card)}
-                questions = questions_for(profile, card)
-                response, transport, fingerprint, problems = cached_or_evaluate(client, out_dir, state, questions)
-                decision = decision_from(response["answers"], problems, config.get("min_confidence"))
-                entry = {"candidate_id": card["id"], "input_fingerprint": fingerprint, "candidate_card": card,
-                         "answers": response["answers"], "problems": problems, "response_model": response["model"],
-                         "usage": response["usage"], "transport": transport, "decision": decision}
-                records.append(entry)
-                stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
-                stream.flush()
+            def evaluate_item(pair):
+                idx, candidate = pair
+                if stop_event.is_set(): return
+                try:
+                    card = public_candidate_card(candidate)
+                    state = {"data_scope": config["scope"], "profile": remote_profile_context(profile), "candidate": remote_card(card)}
+                    outcome = cached_or_evaluate(client, out_dir, state, questions_for(profile, card), quota=quota)
+                    if outcome is None:
+                        with stream_lock: budget_deferred.append((idx, card["id"]))
+                        return
+                    response, transport, fingerprint, problems = outcome
+                    decision = decision_from(response["answers"], problems, config.get("min_confidence"))
+                    entry = {"candidate_id": card["id"], "input_fingerprint": fingerprint, "candidate_card": card,
+                             "answers": response["answers"], "problems": problems, "response_model": response["model"],
+                             "usage": response["usage"], "transport": transport, "decision": decision}
+                    with stream_lock:
+                        order_index[id(entry)] = idx
+                        records.append(entry)
+                        stream.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                        stream.flush()
+                except BaseException as error:
+                    stop_event.set()
+                    with stream_lock:
+                        if first_failure[0] is None: first_failure[:] = [error, candidate["id"]]
+                    raise
+
+            if workers == 1:
+                for pair in enumerate(scheduled): evaluate_item(pair)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                    futures = [executor.submit(evaluate_item, pair) for pair in enumerate(scheduled)]
+                    for fut in futures:
+                        try: fut.result()
+                        except BaseException:
+                            if first_failure[0] is None: raise
+                if first_failure[0] is not None: raise first_failure[0]
     except BaseException as error:
-        run.update(status="failed_partial", error=type(error).__name__, failed_candidate_id=current_id)
+        records.sort(key=lambda item: order_index.get(id(item), 0))
+        if budget_deferred: deferred[:0] = [cid for _, cid in sorted(budget_deferred)]
+        if quota.unknown_tokens: run["usage_unknown_reserved_tokens"] = quota.unknown_tokens
+        run.update(status="failed_partial", error=type(error).__name__, failed_candidate_id=first_failure[1])
         raise
     else:
+        if budget_deferred: deferred[:0] = [cid for _, cid in sorted(budget_deferred)]
+        records.sort(key=lambda item: order_index.get(id(item), 0))
         if config["mode"] == "review":
             records.sort(key=lambda item: (-item["decision"]["priority"], item["candidate_id"]))
-            for order, item in enumerate(records, 1):
-                item["review_order"] = order
+            for order, item in enumerate(records, 1): item["review_order"] = order
         run["status"] = "complete"
     finally:
+        if own_client and hasattr(client, "close"): client.close()
         write_json(run, path)
     return run, path
 
@@ -636,10 +779,14 @@ def main(argv=None):
         rank.add_argument("--candidates", required=True)
         rank.add_argument("--out", required=True)
         rank.add_argument("--limit", type=int)
+    sub.choices["rank"].add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY)
+    sub.choices["rank"].add_argument("--max-input-tokens", type=int)
     args = parser.parse_args(argv)
     try:
         if args.timeout < 1 or (getattr(args, "limit", None) is not None and args.limit < 1):
             raise ConfigError("--timeout 和 --limit 须为正整数")
+        if getattr(args, "max_input_tokens", None) is not None and args.max_input_tokens < 1:
+            raise ConfigError("--max-input-tokens 须为正整数")
         if args.command == "plan":
             from fetch import load_list
             profile = read_profile(args.profile)
@@ -650,7 +797,8 @@ def main(argv=None):
             return 0
         config = load_config(args.env_file)
         if args.command == "smoke":
-            record, path = run_smoke(config, args.out_dir, JevClient(config, timeout=args.timeout))
+            with JevClient(config, timeout=args.timeout, concurrency=1) as client:
+                record, path = run_smoke(config, args.out_dir, client)
             answer = record["result"]["answers"]["english_abstract_status"].get("choice")
             print(f"Jev 连通成功｜请求模型 {config['model']}｜响应模型 {record['result']['model']}｜英文摘要判断 {answer}｜审计记录 {path}")
         else:
@@ -659,7 +807,9 @@ def main(argv=None):
                 candidates = json.load(handle)
             from fetch import load_list
             seen = load_list(Path(args.candidates).parent / "seen.json", "seen.json")
-            run, path = run_rank(config, profile, candidates, args.out, args.limit, JevClient(config, timeout=args.timeout), seen=seen)
+            with JevClient(config, timeout=args.timeout, concurrency=args.concurrency) as client:
+                run, path = run_rank(config, profile, candidates, args.out, args.limit, client, seen=seen,
+                                     max_input_tokens=args.max_input_tokens)
             flagged = sum(1 for item in run["records"] if item["decision"]["flags"])
             print(f"Jev {config['mode']} 运行完成｜已评估 {len(run['records'])}｜带标记 {flagged}｜跳过 {len(run['skipped'])}｜审计记录 {path}")
     except ConfigError as error:  # 配置或用法问题

@@ -287,9 +287,10 @@ def prerank(pool, profile, seeds, seen, top=40):
     return sorted(cards, key=lambda x: (-x["rule_score"], x["id"]))[:top]
 
 
-def screen(pool_path, profile_path, destination, mode="jev", reason=None, limit=40, plan_only=False, env_file=None, client=None):
-    if limit < 1 or limit > 200:
-        raise ValueError("每次 screen 的 limit 须在 1 至 200 之间")
+def screen(pool_path, profile_path, destination, mode="jev", reason=None, limit=40, plan_only=False, env_file=None, client=None,
+           *, concurrency=jev_rank.DEFAULT_CONCURRENCY, max_input_tokens=None):
+    if limit < 1 or limit > 1000:
+        raise ValueError("每次 screen 的 limit 须在 1 至 1000 之间")
     pool, profile, seeds, seen = context(pool_path, profile_path)
     baseline = prerank(pool, profile, seeds, seen, max(1, len(pool)))
     by_id = {p["id"]: p for p in pool}
@@ -310,7 +311,14 @@ def screen(pool_path, profile_path, destination, mode="jev", reason=None, limit=
         # The product workflow always uses review. Direct jev_rank keeps shadow for comparisons.
         config["mode"] = "review"
         jev_rank.run_plan(profile, ordered, destination, model=config["model"], limit=limit, seen=seen)
-        run, _ = jev_rank.run_rank(config, profile, ordered, Path(pool_path).parent, limit=limit, client=client, seen=seen)
+        own_client = client is None
+        active_client = client or jev_rank.JevClient(config, concurrency=concurrency)
+        try:
+            run, _ = jev_rank.run_rank(config, profile, ordered, Path(pool_path).parent, limit=limit, client=active_client,
+                                       seen=seen, max_input_tokens=max_input_tokens)
+        finally:
+            if own_client and hasattr(active_client, "close"):
+                active_client.close()
         packet = screening.make_packet(pool, profile, baseline[:limit], run=run)
     else:
         raise ValueError("未知筛选模式")
@@ -355,6 +363,8 @@ def main(argv=None):
             command.add_argument("--mode", choices=("jev", "basic"), default="jev")
             command.add_argument("--reason")
             command.add_argument("--limit", type=int, default=40)
+            command.add_argument("--concurrency", type=int, default=jev_rank.DEFAULT_CONCURRENCY)
+            command.add_argument("--max-input-tokens", type=int)
             command.add_argument("--plan-only", action="store_true")
             command.add_argument("--env-file")
         if name == "prerank": command.add_argument("--top", type=int, default=40)
@@ -368,7 +378,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "screen":
-            path = screen(args.pool, args.profile, args.out, args.mode, args.reason, args.limit, args.plan_only, args.env_file)
+            path = screen(args.pool, args.profile, args.out, args.mode, args.reason, args.limit, args.plan_only, args.env_file,
+                          concurrency=args.concurrency, max_input_tokens=args.max_input_tokens)
             print(f"已生成 {path}")
         elif args.command == "prerank":
             if args.top < 1: raise ValueError("--top 须为正整数")
