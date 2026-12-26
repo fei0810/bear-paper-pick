@@ -189,6 +189,40 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(eligible, [])
             self.assertIn("metadata_requires_review", skipped[0]["reasons"])
 
+    def test_upgrade_preserves_legacy_line_seen_and_feedback_and_missing_key_guidance(self):
+        import os
+        with tempfile.TemporaryDirectory() as directory:
+            line = Path(directory) / "paper-radar-data" / "legacy-line"
+            line.mkdir(parents=True)
+            profile = copy.deepcopy(PROFILE)
+            profile["layer_targets"] = {x: "0-2" for x in radar.LAYERS}
+            pool = [
+                candidate("W_pushed", publication_date="2026-05-10"),
+                candidate("W_active", publication_date="2026-08-20"),
+            ]
+            seen = [{"id": "W_pushed", "doi": "10.1000/w_pushed", "title": "Title W_pushed", "date": "2026-06-01", "feedback": "up"}]
+            fetch.write_json(profile, line / "profile_snapshot.json")
+            fetch.write_json(pool, line / "candidates.json")
+            fetch.write_json(seen, line / "seen.json")
+
+            with patch.dict(os.environ, {}, clear=True):
+                status_txt = radar.status_report(line / "candidates.json", line / "profile_snapshot.json", env_file=line / "missing.env")
+                self.assertIn("Bear Paper Pick v", status_txt)
+                self.assertIn("未配置 TYPESAFE_API_KEY 可选路径", status_txt)
+                with self.assertRaises(jev_rank.ConfigError):
+                    radar.screen(line / "candidates.json", line / "profile_snapshot.json", line / "rev-nokey", env_file=line / "missing.env")
+
+            with patch.object(sys, "argv", ["fetch.py", "seen", "feedback", str(line / "seen.json"), "W_pushed", "down", "--note", "后续复现基线不足"]), contextlib.redirect_stdout(io.StringIO()):
+                fetch.main()
+            upgraded_seen = json.loads((line / "seen.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(upgraded_seen[0]["feedback"]), 2)
+            self.assertEqual(upgraded_seen[0]["feedback"][0]["value"], "up")
+            self.assertEqual(upgraded_seen[0]["feedback"][1]["note"], "后续复现基线不足")
+
+            pkt_path = radar.screen(line / "candidates.json", line / "profile_snapshot.json", line / "rev-basic", mode="basic", reason="用户显式选择基础模式验旧线升级")
+            pkt = radar.read(pkt_path)
+            self.assertEqual([c["id"] for c in pkt["baseline"]], ["W_active"])
+
 
 if __name__ == "__main__":
     unittest.main()

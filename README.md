@@ -12,7 +12,7 @@ Bear Paper Pick 是一个面向研究者的 Agent Skill。给出少量种子论�
 
 四层输出分别是核心近邻、相邻启发、跨域同构和经典回溯。Jev 提供的匹配分不是论文质量分；经典须补充历史或引用依据，跨域须说明迁移边界。当前没有独立研究者盲评证明 Jev 优于基础筛选。
 
-缺少服务配置时主流程明确报错。用户可以明确选择基础模式，并留下原因；该模式不调用 Jev，在产出中标明。`shadow` 只用于独立对照，不是主工作流的默认模式。
+缺少服务配置时主流程明确报错，绝不静默降级。Agent 会提示两条明确路径：配置 `TYPESAFE_API_KEY` 启用默认 Jev 主流程，或由用户明确选择基础模式（`--mode basic --reason`）并留下原因；基础模式不调用 Jev，并在产出首屏标明。`shadow` 只用于独立对照，不是主工作流的默认模式。
 
 ## 安装与第一次使用
 
@@ -28,7 +28,7 @@ git rev-parse HEAD
 
 记录当前提交，便于复现和反馈。开发时可直接让 Agent 阅读本仓库的 [SKILL.md](SKILL.md)。若宿主支持本地 Skill 目录，可将本目录安装为 `bear-paper-pick`；运行包保留该目录名。Claude Code 常用 `~/.claude/skills/bear-paper-pick/`，Codex 常用 `~/.codex/skills/bear-paper-pick/`。安装后，Codex 中可用 `$bear-paper-pick` 显式调用，或直接说“用 Bear Paper Pick”；具体宿主的发现与触发仍需实测。不要把研究数据放入安装目录。
 
-复制 `.env.example` 为 `.env`，自行填写 `TYPESAFE_API_KEY`。也可设置 `BEAR_PAPER_PICK_ENV_FILE` 指向仓库外的配置文件，所有脚本共用它；旧 `BEAR_SIFT_ENV_FILE` 继续兼容，新旧同时设置时优先用新名称。进程环境变量中的配置值优先于文件。配置完成后可运行 `python3 scripts/sift.py status` 做零网络环境检查（绝不打印密钥明文）。示例里没有可用密钥。[TypeSafe API 文档](https://docs.typesafe.ai/api)提供服务入口；API 服务费用由使用者承担，本项目不包含额度。
+复制 `.env.example` 为 `.env`，自行填写 `TYPESAFE_API_KEY`。也可设置 `BEAR_PAPER_PICK_ENV_FILE` 指向仓库外的配置文件，所有脚本共用它；旧 `BEAR_SIFT_ENV_FILE` 继续兼容，新旧同时设置时优先用新名称。进程环境变量中的配置值优先于文件。配置完成后可运行 `python3 scripts/sift.py status` 做零网络环境检查（显示当前版本号、配置状态及研究线未缓存候选的预估输入 token，绝不打印密钥明文；默认 `paper-radar-jev-v2` 6 题每篇约消耗 2.1k–2.5k 输入 token 与约 0.3k 输出 token）。示例里没有可用密钥。[TypeSafe API 文档](https://docs.typesafe.ai/api)提供服务入口；API 服务费用由使用者承担，本项目不包含额度。
 
 对 Agent 说：
 

@@ -449,6 +449,61 @@ class FetchRegressionTests(unittest.TestCase):
             self.assertIn("预览将归档 1 条", preview)
             self.assertEqual(len(json.loads(pool_path.read_text(encoding="utf-8"))), 3)
 
+    def test_datacite_prefers_submitted_over_created_and_enrich_no_s2_and_language_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pool_path = Path(directory) / "candidates.json"
+            items = [
+                {"id": "W_dc", "doi": "10.48550/arxiv.2601.00001", "title": "DataCite Date Priority", "year": 2026},
+                {"id": "W_fr_orig", "doi": "10.1000/fr1", "title": "Article Francais", "abstract": "Texte francais.", "abstract_language": "fr"},
+                {"id": "W_conflict", "doi": "10.1000/conf1", "type": "preprint", "title": "Bilingual Entry", "abstract": "Some text.", "abstract_language": "en"},
+                {"id": "W_noabs", "doi": "10.1000/noabs1", "title": "Needs Abstract"},
+            ]
+            pool_path.write_text(json.dumps(items), encoding="utf-8")
+
+            def fake_dc(url, headers=None, body=None):
+                if "api.datacite.org" in url:
+                    return {"data": {"attributes": {
+                        "doi": "10.48550/arxiv.2601.00001",
+                        "titles": [{"title": "DataCite Date Priority"}],
+                        "dates": [
+                            {"date": "2025-12-01", "dateType": "Created"},
+                            {"date": "2026-01-05T12:00:00Z", "dateType": "Submitted", "dateInformation": "v1"},
+                        ],
+                    }}}
+                raise AssertionError(url)
+
+            with patch.object(fetch, "get", fake_dc):
+                self.run_main("verify", str(pool_path), "W_dc")
+            after_verify = {it["id"]: it for it in json.loads(pool_path.read_text(encoding="utf-8"))}
+            self.assertEqual(after_verify["W_dc"]["publication_date"], "2026-01-05")
+            self.assertEqual(after_verify["W_dc"]["metadata_verification"]["date_field"], "datacite:Submitted")
+
+            s2_called = []
+            def fake_enrich(url, headers=None, body=None):
+                if "semanticscholar.org" in url:
+                    s2_called.append(url)
+                    raise AssertionError("S2 should not be called when --no-s2 is passed")
+                if "api.crossref.org/works?" in url:
+                    return {"message": {"items": [
+                        {"DOI": "10.1000/fr1", "language": "en"},
+                        {"DOI": "10.1000/conf1", "language": "fre"},
+                        {"DOI": "10.1000/noabs1", "language": "en", "abstract": "<jats:p>Crossref English abstract.</jats:p>"},
+                    ]}}
+                raise AssertionError(url)
+
+            with patch.object(fetch, "get", fake_enrich):
+                self.run_main("enrich", str(pool_path), "--no-s2")
+            self.assertEqual(s2_called, [])
+            after_enrich = {it["id"]: it for it in json.loads(pool_path.read_text(encoding="utf-8"))}
+            # Existing 'fr' is preserved, not overwritten by Crossref 'en'
+            self.assertEqual(after_enrich["W_fr_orig"]["abstract_language"], "fr")
+            # Existing 'en' conflicted by Crossref 'fre' is revoked
+            self.assertIsNone(after_enrich["W_conflict"]["abstract_language"])
+            self.assertTrue(after_enrich["W_conflict"]["language_conflict"])
+            # Missing abstract filled from Crossref without S2
+            self.assertEqual(after_enrich["W_noabs"]["abstract"], "Crossref English abstract.")
+            self.assertEqual(after_enrich["W_noabs"]["abstract_language"], "en")
+
 
 if __name__ == "__main__":
     unittest.main()

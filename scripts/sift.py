@@ -164,6 +164,17 @@ def channel_summary(reports, skips):
     return result
 
 
+def _verified_date_label(item):
+    mv = item.get("metadata_verification") or {}
+    if mv.get("publication_date"):
+        src_url, df = str(mv.get("source") or ""), str(mv.get("date_field") or "")
+        if "datacite.org" in src_url or df.startswith("datacite:"):
+            dtype = df.split(":", 1)[1] if ":" in df else "日期"
+            return f"（DataCite {dtype} 完整日期）"
+        return "（Crossref 完整日期）"
+    return "（来源记录，核验未获完整日精度）" if mv else "（来源记录，未独立核验）"
+
+
 def md(value):
     return re.sub(r"([\\`*_{}\[\]<>#|])", r"\\\1", str(value or "")).replace("\n", " ")
 
@@ -221,7 +232,7 @@ def render(selection, pool, profile, seeds, seen, channels, destination, packet=
             authors = item.get("authors") or []
             author_text = "；".join(authors) if len(authors) <= 3 else authors[0] + " 等；末位作者 " + authors[-1]
             date = item.get("publication_date") or (str(item.get("year")) + "（仅年份）" if item.get("year") else "日期缺失")
-            date += "（Crossref 完整日期）" if item.get("metadata_verification", {}).get("publication_date") else "（来源记录，未独立核验）"
+            date += _verified_date_label(item)
             text.extend([f"### {number}. {md(item['title'])}", "", f"{md(author_text or '作者缺失')}。{md(item.get('venue') or '刊名缺失')}。{date}。", ""])
             doi = fetch.doi_key(item.get("doi"))
             link = "https://doi.org/" + doi if doi else ("https://openalex.org/" + item['id'] if re.fullmatch(r"W\d+", item['id']) else None)
@@ -306,19 +317,36 @@ def register(receipt_path, pool_path, profile_path):
     return len(selection["picks"])
 
 
-def _previously_evaluated_ids(line_dir):
-    evaluated = set()
-    runs_dir = Path(line_dir) / "runs"
-    if not runs_dir.is_dir():
-        return evaluated
-    for run_path in sorted(runs_dir.glob("rank-run-*.json")):
-        try:
-            data = read(run_path)
-            if isinstance(data, dict) and data.get("status") == "complete":
-                evaluated.update(r["candidate_id"] for r in data.get("records", []) if isinstance(r, dict) and "candidate_id" in r)
-        except (OSError, ValueError):
-            pass
-    return evaluated
+def _resolve_model_and_min_conf(env_file=None):
+    selected_env = jev_rank.resolve_env_file(env_file)
+    values = jev_rank.read_dotenv(selected_env)
+    model = (jev_rank.os.environ.get("JEV_MODEL") or values.get("JEV_MODEL") or jev_rank.DEFAULT_MODEL).strip()
+    raw_mc = (jev_rank.os.environ.get("JEV_MIN_CONFIDENCE") or values.get("JEV_MIN_CONFIDENCE") or "").strip()
+    min_conf = float(raw_mc) if raw_mc else None
+    return model, min_conf
+
+
+def _valid_cached_records(line_dir, profile, pool, seeds, seen, *, model=None, min_confidence=None):
+    """Return active eligible candidates whose current remote input_fingerprint already has a valid cached response."""
+    model = model or jev_rank.DEFAULT_MODEL
+    used = seeds | set().union(*(fetch.identity_keys(x) for x in seen))
+    cached_records = []
+    for item in pool:
+        if (fetch.identity_keys(item) & used) or item.get("is_retracted") or item.get("metadata_conflict") or jev_rank.eligibility(item):
+            continue
+        card = jev_rank.public_candidate_card(item)
+        state = {"data_scope": jev_rank.ALLOWED_SCOPE, "profile": jev_rank.remote_profile_context(profile), "candidate": jev_rank.remote_card(card)}
+        qs = jev_rank.questions_for(profile, card)
+        resp, transport, fp, problems = jev_rank.read_cached_response(line_dir, model, state, qs)
+        if resp is not None and not problems:
+            dec = jev_rank.decision_from(resp["answers"], [], min_confidence)
+            cached_records.append({
+                "candidate_id": card["id"], "input_fingerprint": fp, "candidate_card": card,
+                "answers": resp["answers"], "problems": [], "response_model": resp["model"],
+                "usage": resp.get("usage") or {}, "transport": transport, "decision": dec,
+            })
+    cached_records.sort(key=lambda r: (-r["decision"]["priority"], r["candidate_id"]))
+    return cached_records
 
 
 def prerank(pool, profile, seeds, seen, top=40, *, excluded_ids=None):
@@ -349,7 +377,10 @@ def screen(pool_path, profile_path, destination, mode="jev", reason=None, limit=
     if limit < 1 or limit > 1000:
         raise ValueError("每次 screen 的 limit 须在 1 至 1000 之间")
     pool, profile, seeds, seen = context(pool_path, profile_path)
-    excluded = _previously_evaluated_ids(Path(pool_path).parent) if fresh else None
+    line_dir = Path(pool_path).parent
+    preview_model, preview_mc = _resolve_model_and_min_conf(env_file)
+    carryover = _valid_cached_records(line_dir, profile, pool, seeds, seen, model=preview_model, min_confidence=preview_mc) if (fresh and mode == "jev") else []
+    excluded = {r["candidate_id"] for r in carryover} if carryover else None
     baseline = prerank(pool, profile, seeds, seen, max(1, len(pool)), excluded_ids=excluded)
     by_id = {p["id"]: p for p in pool}
     ordered = [by_id[c["id"]] for c in baseline]
@@ -358,26 +389,30 @@ def screen(pool_path, profile_path, destination, mode="jev", reason=None, limit=
         raise ValueError("筛选输出已存在，请使用新的期次或修订目录")
     if plan_only:
         if mode != "jev": raise ValueError("基础模式无需外发预览")
-        selected_env = jev_rank.resolve_env_file(env_file)
-        values = jev_rank.read_dotenv(selected_env)
-        model = jev_rank.os.environ.get("JEV_MODEL") or values.get("JEV_MODEL") or jev_rank.DEFAULT_MODEL
-        return jev_rank.run_plan(profile, ordered, destination, model=model, limit=limit, seen=seen)[1]
+        return jev_rank.run_plan(profile, ordered, destination, model=preview_model, limit=limit, seen=seen,
+                                 cache_dir=line_dir, max_input_tokens=max_input_tokens)[1]
     if mode == "basic":
         packet = screening.make_packet(pool, profile, baseline[:limit], reason=reason)
     elif mode == "jev":
         config = jev_rank.load_config(env_file)
         # The product workflow always uses review. Direct jev_rank keeps shadow for comparisons.
         config["mode"] = "review"
-        jev_rank.run_plan(profile, ordered, destination, model=config["model"], limit=limit, seen=seen)
+        if fresh and (config["model"] != preview_model or config.get("min_confidence") != preview_mc):
+            carryover = _valid_cached_records(line_dir, profile, pool, seeds, seen, model=config["model"], min_confidence=config.get("min_confidence"))
+            excluded = {r["candidate_id"] for r in carryover} if carryover else None
+            baseline = prerank(pool, profile, seeds, seen, max(1, len(pool)), excluded_ids=excluded)
+            ordered = [by_id[c["id"]] for c in baseline]
+        jev_rank.run_plan(profile, ordered, destination, model=config["model"], limit=limit, seen=seen,
+                          cache_dir=line_dir, max_input_tokens=max_input_tokens)
         own_client = client is None
         active_client = client or jev_rank.JevClient(config, concurrency=concurrency)
         try:
-            run, _ = jev_rank.run_rank(config, profile, ordered, Path(pool_path).parent, limit=limit, client=active_client,
+            run, _ = jev_rank.run_rank(config, profile, ordered, line_dir, limit=limit, client=active_client,
                                        seen=seen, max_input_tokens=max_input_tokens)
         finally:
             if own_client and hasattr(active_client, "close"):
                 active_client.close()
-        packet = screening.make_packet(pool, profile, baseline[:limit], run=run)
+        packet = screening.make_packet(pool, profile, baseline[:limit], run=run, carryover=carryover or None)
     else:
         raise ValueError("未知筛选模式")
     errors = screening.validate_packet(packet, pool, profile)
@@ -409,6 +444,8 @@ def deliver(pool_path, profile_path, selection_path, screening_path, destination
 
 def status_report(pool_path=None, profile_path=None, env_file=None):
     """Zero-network environment doctor and optional research-line dashboard (never prints secret values)."""
+    ver_file = Path(__file__).resolve().parents[1] / "VERSION"
+    version = ver_file.read_text(encoding="utf-8").strip() if ver_file.is_file() else "unknown"
     resolved = jev_rank.resolve_env_file(env_file)
     vals = jev_rank.read_dotenv(resolved)
     pick_val = lambda k, *al: next((jev_rank.os.environ.get(x) or vals.get(x) for x in (k, *al) if (jev_rank.os.environ.get(x) or vals.get(x))), "")
@@ -417,9 +454,11 @@ def status_report(pool_path=None, profile_path=None, env_file=None):
     has_oa = bool(pick_val("OPENALEX_API_KEY").strip())
     has_s2 = bool(pick_val("SEMANTIC_SCHOLAR_API_KEY", "S2_API_KEY").strip())
     lines = [
-        f"环境与配置检查（零网络）：Python {sys.version.split()[0]}｜配置文件 {resolved}（{'存在' if resolved.exists() else '未创建'}）",
-        f"服务就绪：Jev={'已配置（' + jev_model + '）' if has_jev else '未配置（需设置 TYPESAFE_API_KEY 或显式用 --mode basic --reason）'}｜OpenAlex Key={'已配置' if has_oa else '未配置（可用公开额度）'}｜S2 Key={'已配置' if has_s2 else '未配置（s2 推荐通道将自动跳过）'}",
+        f"Bear Paper Pick v{version}｜环境与配置检查（零网络）：Python {sys.version.split()[0]}｜配置文件 {resolved}（{'存在' if resolved.exists() else '未创建'}）",
+        f"服务就绪：Jev={'已配置（' + jev_model + '）' if has_jev else '未配置'}｜OpenAlex Key={'已配置' if has_oa else '未配置（可用公开额度）'}｜S2 Key={'已配置' if has_s2 else '未配置（s2 推荐跳过；enrich 仍匿名查公开 DOI，可用 --no-s2 关闭）'}",
     ]
+    if not has_jev:
+        lines.append("未配置 TYPESAFE_API_KEY 可选路径：① 配置 Key 启用默认 Jev 主流程（单篇约 2.1k-2.5k input tokens）；② 由用户显式确认后运行 --mode basic --reason \"原因\"（禁止静默降级）。")
     if pool_path or profile_path:
         if not (pool_path and profile_path):
             raise ValueError("查看研究线水位须同时提供 --pool 与 --profile")
@@ -428,13 +467,19 @@ def status_report(pool_path=None, profile_path=None, env_file=None):
         active = [p for p in pool if not (fetch.identity_keys(p) & used)]
         elig = [p for p in active if not p.get("is_retracted") and not p.get("metadata_conflict") and not jev_rank.eligibility(p)]
         need_enrich = sum(1 for p in active if p.get("doi") and (not (p.get("abstract") or "").strip() or str(p.get("abstract_language") or "").lower() != "en"))
-        prev = _previously_evaluated_ids(Path(pool_path).parent)
-        fresh_elig = sum(1 for p in elig if p["id"] not in prev)
+        line_dir = Path(pool_path).parent
+        cached = _valid_cached_records(line_dir, profile, pool, seeds, seen, model=jev_model)
+        cached_ids = {r["candidate_id"] for r in cached}
+        uncached_elig = [p for p in elig if p["id"] not in cached_ids]
+        est_tok = sum(jev_rank._estimate_input_tokens(
+            {"data_scope": jev_rank.ALLOWED_SCOPE, "profile": jev_rank.remote_profile_context(profile),
+             "candidate": jev_rank.remote_card(card := jev_rank.public_candidate_card(p))},
+            jev_rank.questions_for(profile, card), jev_model) for p in uncached_elig)
         up_cnt = sum(1 for s in seen if isinstance(s.get("feedback"), list) and s["feedback"] and s["feedback"][-1].get("value") == "up")
         dn_cnt = sum(1 for s in seen if isinstance(s.get("feedback"), list) and s["feedback"] and s["feedback"][-1].get("value") == "down")
         window = (profile.get("selection_policy") or {}).get("recent_since") or "未指定"
         lines.append(f"研究线：{profile['line_name']}｜时间窗起点 {window}｜种子标识 {len(seeds)}｜已推送 {len(seen)}（👍 {up_cnt} / 👎 {dn_cnt}）")
-        lines.append(f"候选池：总计 {len(pool)}｜未推活跃 {len(active)}｜Jev 合格 {len(elig)}（其中尚未评估新作 {fresh_elig}）｜待补摘要/语种 {need_enrich}"
+        lines.append(f"候选池：总计 {len(pool)}｜未推活跃 {len(active)}｜Jev 合格 {len(elig)}（当前画像已缓存 {len(cached_ids)}，待新评 {len(uncached_elig)}，全量新请求预估 ~{est_tok} input tokens）｜待补摘要/语种 {need_enrich}"
                      + ("（建议先运行 fetch.py enrich）" if need_enrich else ""))
     return "\n".join(lines)
 
@@ -460,7 +505,7 @@ def main(argv=None):
             command.add_argument("--limit", type=int, default=40)
             command.add_argument("--concurrency", type=int, default=jev_rank.DEFAULT_CONCURRENCY)
             command.add_argument("--max-input-tokens", type=int)
-            command.add_argument("--fresh", action="store_true", help="仅评估尚未在往期完整 rank-run 中评估过的新候选")
+            command.add_argument("--fresh", action="store_true", help="仅将本次配额用于当前画像下尚无有效缓存的新候选/变更候选，并保留往期有效缓存备选")
             command.add_argument("--plan-only", action="store_true")
             command.add_argument("--env-file")
         if name == "prerank": command.add_argument("--top", type=int, default=40)

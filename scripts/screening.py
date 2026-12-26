@@ -16,19 +16,24 @@ def fingerprint(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def make_packet(pool, profile, cards, *, run=None, reason=None):
+def make_packet(pool, profile, cards, *, run=None, reason=None, carryover=None):
     if run is None and not (isinstance(reason, str) and reason.strip()):
         raise ValueError("基础模式须记录原因")
     if run is not None and (run.get("status") != "complete" or run.get("configuration", {}).get("mode") != "review"):
         raise ValueError("主流程需要已完成的 Jev review 运行")
     evaluated_ids = [r["candidate_id"] for r in (run or {}).get("records", []) if isinstance(r, dict) and "candidate_id" in r]
-    return {"schema_version": SCHEMA, "mode": "jev" if run is not None else "basic",
-            "pool_snapshot_hash": fingerprint(pool), "profile_hash": fingerprint(profile),
-            "evaluated_ids": evaluated_ids, "baseline": cards, "reason": reason, "jev_run": run}
+    pkt = {"schema_version": SCHEMA, "mode": "jev" if run is not None else "basic",
+           "pool_snapshot_hash": fingerprint(pool), "profile_hash": fingerprint(profile),
+           "evaluated_ids": evaluated_ids, "baseline": cards, "reason": reason, "jev_run": run}
+    if carryover:
+        pkt["carryover_records"] = carryover
+    return pkt
 
 
 def records(packet):
-    return {r["candidate_id"]: r for r in (packet.get("jev_run") or {}).get("records", [])}
+    out = {r["candidate_id"]: r for r in (packet.get("carryover_records") or ()) if isinstance(r, dict) and "candidate_id" in r}
+    out.update({r["candidate_id"]: r for r in (packet.get("jev_run") or {}).get("records", [])})
+    return out
 
 
 def _expected_sentences(abstract):
@@ -122,11 +127,14 @@ def validate_packet(packet, pool, profile, *, selected_ids=None):
     items = run.get("records")
     if not isinstance(items, list):
         return errors + ["Jev records 须为数组"]
+    carryover = packet.get("carryover_records") or []
+    if not isinstance(carryover, list):
+        return errors + ["carryover_records 须为数组"]
     by_id = {p["id"]: p for p in pool}
     selected = set(selected_ids) if selected_ids is not None else None
     used = set()
     model = run.get("configuration", {}).get("model_requested")
-    for record in items:
+    for record in [*items, *carryover]:
         item_id = record.get("candidate_id") if isinstance(record, dict) else None
         if not isinstance(item_id, str) or not item_id or item_id in used:
             errors.append("Jev 记录包含未知或重复候选")
@@ -200,6 +208,7 @@ def unassessed_count(packet, pool, *, seeds=None, seen=None):
     if pool is None or packet.get("mode") != "jev": return 0
     run = packet.get("jev_run") or {}
     known = ({r.get("candidate_id") for r in run.get("records", []) if isinstance(r, dict)}
+             | {r.get("candidate_id") for r in (packet.get("carryover_records") or ()) if isinstance(r, dict)}
              | {s.get("candidate_id") for s in run.get("skipped", []) if isinstance(s, dict)}
              | set(run.get("deferred", [])))
     excluded = set(seeds or ()) or set().union(*(fetch.identity_keys(x) for x in (run.get("profile") or {}).get("seed_ids", [])))
@@ -214,6 +223,9 @@ def summary(packet, pool=None, *, seeds=None, seen=None):
     good = sum(not r["problems"] for r in run["records"])
     text = (f"Jev {run['configuration']['model_requested']}：有效评估 {good} 篇，异常响应 {len(run['records']) - good} 篇，"
             f"跳过 {len(run.get('skipped', []))} 篇，超出调用上限暂缓 {len(run.get('deferred', []))} 篇。宿主 Agent 复核并决定最终采用。")
+    carry_cnt = len(packet.get("carryover_records") or ())
+    if carry_cnt:
+        text += f" 另附 {carry_cnt} 篇往期当前画像有效缓存备选（未占本期配额）。"
     extra = unassessed_count(packet, pool, seeds=seeds, seen=seen)
     return text + (f" 筛选后候选池新增 {extra} 篇未评估候选。" if extra else "")
 
@@ -282,6 +294,15 @@ def review_markdown(packet, pool=None, *, seeds=None, seen=None):
             text.extend([f"## {card['id']}: {card['title']}", "", _card_meta_line(src)])
             text.extend(pick_evidence({"id": card["id"]}, packet, record_map=record_map, pool_by_id=pool_by_id))
             text.append("")
+        carry_list = packet.get("carryover_records") or []
+        if carry_list:
+            text.extend(["## 往期已评估高分备选（当前画像缓存有效，未占本期配额）", ""])
+            for record in carry_list[:10]:
+                card = record["candidate_card"]
+                src = pool_map.get(card["id"], card)
+                text.extend([f"### {card['id']}: {card['title']}", "", _card_meta_line(src)])
+                text.extend(pick_evidence({"id": card["id"]}, packet, record_map=record_map, pool_by_id=pool_by_id))
+                text.append("")
         skipped_list = packet["jev_run"].get("skipped", [])
         text.extend(["## skipped", ""])
         if not skipped_list:

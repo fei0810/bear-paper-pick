@@ -460,6 +460,70 @@ class ScreeningTests(unittest.TestCase):
         with_note = dict(base_sel, picks=[dict(base_sel["picks"][0], screening_note="2024 跨操作系统执行判定奠基基准，池内无更新的同构环境工作")])
         self.assertEqual(sift.validate(with_note, pool, profile, set(), []), [])
 
+    def test_datacite_vs_crossref_date_labels_fingerprint_fresh_carryover_and_plan_accounting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_cr = candidate("W_cr", publication_date="2026-09-10", metadata_verification={"source": "https://api.crossref.org/works/10.1/a", "publication_date": "2026-09-10", "date_field": "published-online"})
+            p_dc = candidate("W_dc", publication_date="2026-09-12", metadata_verification={"source": "https://api.datacite.org/dois/10.48550%2Farxiv.2609.1", "publication_date": "2026-09-12", "date_field": "datacite:Submitted"})
+            p_yr = candidate("W_yr", publication_date="2024-01-01", year=2024, metadata_verification={"source": "https://api.crossref.org/works/10.1/b", "publication_date": None, "date_precision": "unknown"})
+            pool = [p_cr, p_dc, p_yr]
+            profile = copy.deepcopy(PROFILE)
+            profile["selection_policy"] = {"recent_since": "2026-07-01", "max_per_seed": 2}
+            profile["layer_targets"] = {x: "0-3" for x in sift.LAYERS}
+            fetch.write_json(pool, root / "candidates.json")
+            fetch.write_json(profile, root / "profile.json")
+            fetch.write_json([], root / "seen.json")
+
+            fake = FakeClient()
+            pkt1_path = self.screen(root, name="r1", client=fake, limit=3)
+            self.assertEqual(len(fake.calls), 3)
+            channels = {x: [{"status": "skipped", "reason": "Offline fixture"}] for x in sift.LAYERS}
+            sel1 = {"line": "test", "run_id": "d1", "as_of": "2026-09-29", "picks": [
+                {"id": "W_cr", "layer": "core", "why": "Crossref verified."},
+                {"id": "W_yr", "layer": "canonical", "why": "Year only.", "canonical_basis": "Foundational work.", "screening_note": "Canonical baseline."},
+            ]}
+            sift.render(sel1, pool, profile, set(), [], channels, root / "digest1", sift.read(pkt1_path))
+            d1_text = (root / "digest1/digest.md").read_text(encoding="utf-8")
+            self.assertIn("2026-09-10（Crossref 完整日期）", d1_text)
+            self.assertIn("2024-01-01（来源记录，核验未获完整日精度）", d1_text)
+            sift.register(root / "digest1/receipt.json", root / "candidates.json", root / "profile.json")
+
+            # Plan accounting reflects cached W_dc (1 cached, 1 new remote call when W_w2 is added)
+            pool.append(candidate("W_w2", publication_date="2026-09-20"))
+            fetch.write_json(pool, root / "candidates.json")
+            plan_path = sift.screen(root / "candidates.json", root / "profile.json", root / "plan-check", limit=2, plan_only=True)
+            plan = sift.read(plan_path)
+            self.assertEqual(plan["cached_ids"], ["W_dc"])
+            self.assertEqual(plan["planned_remote_calls"], 1)
+            self.assertGreater(plan["estimated_remote_input_tokens"], 0)
+
+            # Week-2 --fresh advances recent_since only: W_dc stays valid carryover, W_w2 gets the 1 fresh slot, and W_dc can still be picked!
+            profile["selection_policy"]["recent_since"] = "2026-09-01"
+            fetch.write_json(profile, root / "profile.json")
+            pkt2_path = self.screen(root, name="r2-fresh", client=fake, limit=1, fresh=True)
+            self.assertEqual(len(fake.calls), 4)
+            pkt2 = sift.read(pkt2_path)
+            self.assertEqual([r["candidate_id"] for r in pkt2["jev_run"]["records"]], ["W_w2"])
+            self.assertEqual([r["candidate_id"] for r in pkt2["carryover_records"]], ["W_dc"])
+            rev2_md = (root / "r2-fresh/review.md").read_text(encoding="utf-8")
+            self.assertIn("## 往期已评估高分备选", rev2_md)
+            self.assertNotIn("新增 1 篇未评估候选", rev2_md)
+            sel2 = {"line": "test", "run_id": "d2", "as_of": "2026-09-29", "picks": [
+                {"id": "W_dc", "layer": "core", "why": "Carryover arXiv pick."},
+                {"id": "W_w2", "layer": "core", "why": "Fresh week-2 pick."},
+            ]}
+            sift.render(sel2, pool, profile, set(), sift.read(root / "seen.json"), channels, root / "digest2", pkt2)
+            d2_text = (root / "digest2/digest.md").read_text(encoding="utf-8")
+            self.assertIn("2026-09-12（DataCite Submitted 完整日期）", d2_text)
+
+            # When profile positive_axes change, remote input_fingerprint changes -> --fresh MUST re-evaluate W_dc & W_w2!
+            profile["positive_axes"][0]["description"] = "Completely updated research direction requiring fresh Jev evaluation."
+            fetch.write_json(profile, root / "profile.json")
+            pkt3 = sift.read(self.screen(root, name="r3-profile-changed", client=fake, limit=2, fresh=True))
+            self.assertEqual(len(fake.calls), 6)
+            self.assertEqual(sorted(r["candidate_id"] for r in pkt3["jev_run"]["records"]), ["W_dc", "W_w2"])
+            self.assertNotIn("carryover_records", pkt3)
+
 
 if __name__ == "__main__":
     unittest.main()

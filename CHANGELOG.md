@@ -1,5 +1,13 @@
 # 变更记录
 
+## 未发布：1.9.0 发布前契约收口与跨期缓存备选修正
+
+按三路独立产品与代码审查结论完成发布前契约收口：修复 `sift.py render` 将 DataCite 核验日期统一误标为 `Crossref 完整日期` 的问题，按 `metadata_verification` 实际注册源分别标注 `Crossref 完整日期`、`DataCite <dateType> 完整日期` 或 `核验未获完整日精度`，并在 DataCite 日期提取中确保 `Submitted`/`Published`/`Issued` 优先于元数据 `Created` 日期。
+
+将 `sift.py screen --fresh` 与 `sift.py status` 从按历史 `candidate_id` 跳过升级为按当前远程输入指纹（画像 + 候选摘要 + 问题集 + 模型）核验本地有效缓存：当研究轴修改、摘要更新或往期返回存在契约异常时自动纳入重评；仅时间窗推进时将全部 `--limit` 配额用于待新评候选，并把往期有效缓存的高分未入选条目附入 `carryover_records` 呈现在 `review.md` 中供本期直接复核采用。`send-plan-*.json` 与 `sift.py status` 新增当前版本号、有效缓存命中数、计划新远程请求数及预估远程输入 token 对账，并在缺少 `TYPESAFE_API_KEY` 时输出明确的双路径合规引导。
+
+对齐 Semantic Scholar 外发与语种冲突契约：`fetch.py enrich` 新增 `--no-s2` 可选开关以支持完全关闭向 Semantic Scholar `paper/batch` 发送公开 DOI，并在跨源出现非英语标记时保护既有非英语判断或撤销存在冲突的英文标签；在 `docs/PRIVACY.md`、`SKILL.md` 与 `docs/ACCEPTANCE.md` 同步外发范围与验收进展，在 `check_repository.py` 建立可读性友好的脚本规模自动检查，并新增旧研究线升级数据保留回归测试。
+
 ## 未发布：阶段 C 阅读体验、次周追更闭环与跨领域实测修复
 
 重构 `digest.md` 为阅读者优先排版：首屏展示可选 `overview` 本期导读与阅读顺序、四层推荐理由、原文引句及 `[开放全文/PDF]` 直达链接，合并同一论文的重复命中通道计数并消除冗余标点，将通道战报、上游失败提示与筛选运行参数统一下沉至文末 `## 方法与审计记录`。增强 `review.md` 选文上下文，为每篇评估卡片补齐发表日期、刊物、文献类型、命中通道与施引种子，并在 `skipped` 与 `deferred` 列表中附带论文标题、年份与 DOI，便于核查缺额原因。

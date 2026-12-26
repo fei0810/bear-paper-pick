@@ -22,7 +22,7 @@ Windows 没有 fcntl，那里仍须串行。
   author <姓名|Aid>                                 按姓名找 author.id；给 Aid 出档案（机构轨迹/被引/代表作，deep-read 人物层用）
   authorworks <Aid> [--since D] [--limit N] [--save F]
   refs <Wid> [Wid...] [--save F]                       种子参考文献并集与共引计数（经典层通道）
-  enrich <candidates.json> [id...] [--report F]   按需补齐权威摘要/原生英语标签与官方预印本版本血统
+  enrich <candidates.json> [id...] [--no-s2] [--report F] 按需补齐权威摘要/原生英语标签与官方版本血统
   s2 --pos id[,id...] [--neg id,...] [--limit N] [--save F]
                                                        S2 推荐，429 → exit 2
   bibtex <id> [id...]
@@ -320,10 +320,13 @@ def _verify_one_doi(paper_id, doi):
         raise UpstreamError(f"核验失败 {paper_id} ({doi}): {_sanitize_error(err)}") from err
     verified = {"source": dc_url, "verified_at": utc_now(), "title": ((attrs.get("titles") or [{}])[0]).get("title") or "", "doi": attrs.get("doi")}
     date, precision = None, "unknown"
-    dc_dates = sorted((str(d.get("date"))[:10], d.get("dateType") or "date") for d in (attrs.get("dates") or [])
-                      if isinstance(d, dict) and d.get("dateType") in {"Submitted", "Issued", "Published", "Created"}
-                      and re.match(r"^\d{4}-\d{2}-\d{2}", str(d.get("date") or "")))
-    for d_txt, d_type in dc_dates:
+    dc_dates = sorted(
+        ((0 if d.get("dateType") in {"Submitted", "Published", "Issued"} else 1), str(d.get("date"))[:10], d.get("dateType") or "date")
+        for d in (attrs.get("dates") or [])
+        if isinstance(d, dict) and d.get("dateType") in {"Submitted", "Issued", "Published", "Created"}
+        and re.match(r"^\d{4}-\d{2}-\d{2}", str(d.get("date") or ""))
+    )
+    for _, d_txt, d_type in dc_dates:
         try: date, precision, verified["date_field"] = datetime.date.fromisoformat(d_txt).isoformat(), "day", f"datacite:{d_type}"; break
         except ValueError: pass
     verified.update(publication_date=date, date_precision=precision)
@@ -394,7 +397,7 @@ def _native_lang_tag(raw, en_codes):
     return "en" if code in en_codes else "non_en"
 
 
-def enrich_pool(path, paper_ids=None):
+def enrich_pool(path, paper_ids=None, *, use_s2=True):
     """On-demand S2 batch (strict DOI match), Crossref relation, and biomedical Europe PMC enrichment."""
     from config import setting
     pool = load_list(path, "candidates.json")
@@ -416,7 +419,7 @@ def enrich_pool(path, paper_ids=None):
     rel_dois = target_dois if paper_ids else [d for d in target_dois if d in need_abs or any(is_pre(it, d) for it in doi_items.get(d, ()))]
 
     s2_abs = {}
-    if need_abs:
+    if need_abs and use_s2:
         s2_key = setting("SEMANTIC_SCHOLAR_API_KEY", aliases=("S2_API_KEY",))
         hdr = {"x-api-key": s2_key} if s2_key else None
         ordered_need = [d for d in target_dois if d in need_abs]
@@ -515,7 +518,9 @@ def enrich_pool(path, paper_ids=None):
             d = doi_key(it.get("doi"))
             if not d or d not in target_set: continue
             had_abs = bool((it.get("abstract") or "").strip())
-            orig_en = had_abs and str(it.get("abstract_language") or "").strip().lower() == "en"
+            orig_lang = str(it.get("abstract_language") or "").strip().lower()
+            orig_en = had_abs and orig_lang == "en"
+            orig_non_en = had_abs and bool(orig_lang) and orig_lang not in {"en", "eng"}
             if not had_abs:
                 for src_name, store in (("europepmc", ep_abs), ("crossref", cr_abs), ("s2", s2_abs)):
                     if store.get(d):
@@ -523,8 +528,11 @@ def enrich_pool(path, paper_ids=None):
                         it["abstract_source"] = src_name
                         abs_added += 1
                         break
-            has_non_en = (ep_lang.get(d) == "non_en") or (cr_lang.get(d) == "non_en")
-            if bool((it.get("abstract") or "").strip()) and not has_non_en and not orig_en:
+            has_non_en = orig_non_en or (ep_lang.get(d) == "non_en") or (cr_lang.get(d) == "non_en")
+            if has_non_en and orig_en:
+                it["abstract_language"] = None
+                it["language_conflict"] = True
+            elif bool((it.get("abstract") or "").strip()) and not has_non_en and not orig_en:
                 lang_src = "europepmc" if ep_lang.get(d) == "en" else ("crossref" if cr_lang.get(d) == "en" else None)
                 if lang_src:
                     it["abstract_language"] = "en"
@@ -686,7 +694,7 @@ def main():
     args = sys.argv[1:]
     if not args or "-h" in args or "--help" in args: print(__doc__); return
     cmd, rest = args[0], args[1:]
-    valid_flags = {"--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--note", "--noabstract", "--verbose", "--force", "--dry-run"}
+    valid_flags = {"--save", "--since", "--to", "--limit", "--min-year", "--year", "--max", "--doi", "--pos", "--neg", "--report", "--raw-dir", "--from-file", "--note", "--noabstract", "--verbose", "--force", "--dry-run", "--no-s2"}
     unknown = [x for x in rest if x.startswith("--") and x not in valid_flags]
     if unknown: raise UsageError("未知参数：" + ", ".join(unknown))
     def opt(n, d=None):
@@ -733,7 +741,7 @@ def main():
             out = verify_metadata(positional[0], positional[1:])
         elif cmd == "enrich":
             positional = need_words("候选池路径")
-            out = enrich_pool(positional[0], positional[1:] or None)
+            out = enrich_pool(positional[0], positional[1:] or None, use_s2="--no-s2" not in rest)
         elif cmd == "work":
             raw_ids = list(words())
             if opt("--from-file"):

@@ -41,6 +41,9 @@ def main():
         errors.append("Skill frontmatter name/description mismatch")
     if not re.fullmatch(r"\d+\.\d+\.\d+(?:\.dev\d+)?\n", (ROOT / "VERSION").read_text()):
         errors.append("Invalid VERSION")
+    script_lines = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in sorted((ROOT / "scripts").glob("*.py")))
+    if script_lines > 3500:
+        errors.append(f"Script soft budget exceeded: {script_lines} > 3500 lines")
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1

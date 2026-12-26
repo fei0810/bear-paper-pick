@@ -570,11 +570,30 @@ def preflight(profile, candidates, out_dir, limit=None, seen=None):
         else: eligible.append(candidate); used.update(keys)
     return eligible, skipped, deferred
 
-def run_plan(profile, candidates, out_dir, model=DEFAULT_MODEL, limit=None, seen=None):
+def run_plan(profile, candidates, out_dir, model=DEFAULT_MODEL, limit=None, seen=None, *, cache_dir=None, max_input_tokens=None):
     items, skipped, deferred = preflight(profile, candidates, out_dir, limit, seen)
-    requests = [{"model": model, "state": {"data_scope": ALLOWED_SCOPE, "profile": remote_profile_context(profile), "candidate": remote_card(card)}, "questions": questions_for(profile, card)}
-                for card in (public_candidate_card(item) for item in items)]
-    plan = {"schema_version": "paper-radar-jev-plan-v1", "network_calls": 0, "requests": requests, "skipped": skipped, "deferred": deferred}
+    lookup_dir = cache_dir if cache_dir is not None else out_dir
+    requests, cached_ids, budget_deferred = [], [], []
+    est_remote_tokens = 0
+    for item in items:
+        card = public_candidate_card(item)
+        state = {"data_scope": ALLOWED_SCOPE, "profile": remote_profile_context(profile), "candidate": remote_card(card)}
+        qs = questions_for(profile, card)
+        requests.append({"model": model, "state": state, "questions": qs})
+        if read_cached_response(lookup_dir, model, state, qs)[0] is not None:
+            cached_ids.append(card["id"])
+        else:
+            est = _estimate_input_tokens(state, qs, model)
+            if max_input_tokens is not None and est_remote_tokens + est > max_input_tokens:
+                budget_deferred.append(card["id"])
+            else:
+                est_remote_tokens += est
+    plan = {"schema_version": "paper-radar-jev-plan-v1", "network_calls": 0,
+            "cached_ids": cached_ids, "planned_remote_calls": len(items) - len(cached_ids) - len(budget_deferred),
+            "estimated_remote_input_tokens": est_remote_tokens, "budget_deferred": budget_deferred,
+            "requests": requests, "skipped": skipped, "deferred": deferred}
+    if max_input_tokens is not None:
+        plan["max_input_tokens"] = max_input_tokens
     path = audit_path(out_dir, "send-plan")
     write_json(plan, path)
     return plan, path
