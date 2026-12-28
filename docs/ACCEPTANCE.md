@@ -1,6 +1,6 @@
 # 后续新用户验收
 
-状态：已完成首轮 Claude Code CLI（`claude 2.1.353`，底层路由模型 `zhipu/glm-5.4[1m]`）在非生物医学（计算机软件工程智能体）方向的洁净运行包双期闭环实测与暴露问题源码修复复测；原生 Anthropic 模型会话、第二宿主（如 Codex）及真人研究者长期留存验收待继续执行。详细进展见 [开发状态](DEVELOPMENT.md#验证记录)。
+状态：已完成两类宿主的洁净运行包实测——① `v1.9.0` Claude Code CLI（`claude 2.1.353`，底层路由模型 `zhipu/glm-5.4[1m]`）在计算机软件工程智能体方向的洁净双期闭环实测与修复复测；② `v1.10.0` Codex CLI（`codex-cli 0.180.0`，`python3 -I`，提交 `9079e11` 的 29 文件运行包）在 AI 辅助无机材料发现与晶体结构生成方向（OpenRouter `liquid/d1.3-ultra`、`deliver --audit-claims`、阅读报告、幂等登记及 7 项异常/兼容分支）的洁净验收与包哈希不变性校验。未验证项：原生 Anthropic 模型驱动的 Claude Code 会话、Windows 平台，以及多周连续日常追更留存统计。详细进展见 [开发状态](DEVELOPMENT.md#验证记录)。
 
 ## 输入与隔离
 
