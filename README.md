@@ -2,7 +2,7 @@
 
 用 Jev 沿着你的研究方向筛选论文，持续形成值得阅读的四层清单。
 
-Bear Paper Pick 是一个面向研究者的 Agent Skill。给出少量种子论文和研究目标，它组织公开文献检索，用 Jev 判断研究方向匹配、相邻启发与跨域迁移线索，再由宿主 Agent 结合证据完成选题。输出包括阅读清单、BibTeX、Jev 摘要依据、采用说明和可追溯的已推记录。
+Bear Paper Pick 是一个面向研究者的 Agent Skill。给出少量种子论文和研究目标，它组织公开文献检索，用 Jev 判断研究方向匹配、相邻启发与跨域迁移线索，再由宿主 Agent 结合证据完成选题。输出包括阅读清单、BibTeX、Jev 摘要依据、采用说明和可追溯的已推记录。与 `bear-*` 研究技能家族保持松耦合互指、零运行依赖：无种子的单次新领域冷启动摸底或想法查重可交由 `bear-onboard` / `bear-scoop`（若已安装），本技能专司基于已确认种子的跨周有状态追更与全池校准筛选；筛出的重点论文如需追踪改稿差异或核查数据分母与引文，可下游交接 `bear-paper-evolve` 或 `bear-crosscheck`。
 
 当前开发版本为 **1.10.0.dev1**（上一流程稳定版为 `1.9.0`，由 Paper Radar 1.8.0 与公开开发预览 `1.9.0.dev1` 演进）。展示名为 **Bear Paper Pick**，仓库与 Skill 调用标识为 `bear-paper-pick`。源码在 [fei0810/bear-paper-pick](https://github.com/fei0810/bear-paper-pick) 持续维护；本版已完成 91 项离线回归、多厂商 Decision API 适配器（主推单密钥 OpenRouter `liquid/d1.3-ultra`，支持 Google `gemini-decision-2`、Liquid `d1-ultra` 并向后兼容 TypeSafe `jev-1.13.0`）、全池直扫（默认 `--limit 300`）、可选出口反夸大探针与周更留存闭环。尚未实测的其他宿主与长期留存指标见 [新用户验收](docs/ACCEPTANCE.md) 与 [开发状态](docs/DEVELOPMENT.md)。
 
