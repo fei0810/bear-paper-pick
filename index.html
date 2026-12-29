@@ -21,7 +21,37 @@
   <link rel="stylesheet" href="./site.css">
 <link rel="stylesheet" href="brand/tokens.css"><link rel="stylesheet" href="brand/brand.css"><link rel="stylesheet" href="brand/pick.css">
  <noscript><style>.kb.pick .wb-inspector-slot{display:block}.kb.pick .wb-mode-toggle,.kb.pick .kb-layers,.kb.pick .kb-appearance{display:none}body.kb button:not(#toggle-word-inline),.kb [role=tablist],.kb .kb-js{display:none!important}.kb #toggle-word-inline{pointer-events:none;display:inline;padding:0;border:0}.kb .prompt-pre.is-collapsed{max-height:none}.kb .kb-fallback{display:block}</style></noscript>
- <link rel="canonical" href="https://kaopubear.top/bear-paper-pick/"><meta property="og:title" content="Bear Paper Pick｜从读过的论文，找下一篇值得读的"><meta property="og:description" content="用两篇公开论文对照读法，看看从别的领域能学到什么。"></head>
+ <link rel="canonical" href="https://kaopubear.top/bear-paper-pick/"><meta property="og:title" content="Bear Paper Pick｜从读过的论文，找下一篇值得读的"><meta property="og:description" content="用两篇公开论文对照读法，看看从别的领域能学到什么。"><style id="opening-layout">
+.opening{color:var(--kb-ink,var(--ink));min-width:0}
+.opening>*{min-width:0}
+.opening .emblem{display:block;height:auto;max-width:100%;width:108px;object-fit:contain;margin:0}
+body .opening h1{font:600 clamp(31px,3vw,44px)/1.35 "Lantinghei SC","PingFang SC","Microsoft YaHei",sans-serif;letter-spacing:-.025em;color:inherit;text-wrap:balance;margin:0;padding:0}
+.opening h1 em{font-style:normal;color:var(--kb-link,var(--blue))}
+body .opening :is(.kb-lead,.lead){color:var(--kb-muted,var(--muted));font:400 17px/1.8 "PingFang SC",system-ui,sans-serif;max-width:40em;letter-spacing:0;margin:12px 0 0;text-wrap:pretty}
+body .opening :is(.links,.kb-actions){display:flex;flex-wrap:wrap;align-items:center;gap:0 20px;margin:10px 0 0}
+body .opening :is(.links,.kb-actions)>*{font-size:15px;min-height:44px}
+body .opening :is(.links .primary,.kb-actions .kb-go){background:none;color:var(--kb-link,var(--blue));border-radius:0;font-weight:550;text-decoration:underline;text-underline-offset:5px;text-decoration-color:#7398c7;padding:0}
+.opening :is(.primary,.kb-go):hover{text-decoration-thickness:2px}
+@media(max-width:720px){body .opening h1{font-size:clamp(25px,7.1vw,32px);line-height:1.42}body .opening :is(.kb-lead,.lead){font-size:16px;line-height:1.75;margin-top:9px}body .opening :is(.links,.kb-actions){margin-top:5px;gap:0 16px}body .opening :is(.links,.kb-actions)>*{font-size:14px}}
+
+body.kb .opening{width:var(--kb-width);margin-inline:auto}
+body.kb .opening .kb-id{font-size:14px;line-height:1.6;margin:0 0 9px;gap:6px 12px}
+body.kb .opening .kb-id small{font-size:14px}
+body.kb .opening :is(.kb-id,.kb-actions,.kb-lead,.emblem){grid-area:auto}
+body.kb .kb-nav .kb-git{min-height:44px}
+body.kb .kb-nav .kb-git::after{display:none}
+body.kb .kb-nav nav a{min-height:44px}
+@media(max-width:720px){body.kb .kb-nav{padding-block:0;row-gap:0}body.kb .kb-nav nav{padding:0;min-height:44px}body.kb .kb-nav .kb-sign{min-height:49px}body.kb .kb-kicker{gap:3px 10px;font-size:14px;line-height:1.65}}
+
+body.kb.pick .opening{display:grid;grid-template-columns:177px minmax(0,1fr);gap:41px;padding:43px 0 24px;align-items:center}
+.kb.pick .opening .emblem{width:137px;margin:0 auto 15px}.kb.pick .opening .kb-id{margin:0;justify-content:center}
+.kb.pick .opening h1{font-family:"Songti SC","Noto Serif CJK SC",serif;letter-spacing:.01em}
+.kb.pick .opening .kb-lead{max-width:38em}.kb.pick .opening .kb-actions{margin-top:2px}.kb.pick #example{border-top:2px solid var(--kb-ink);padding:28px 0 36px}
+.kb.pick #example .kb-split{grid-template-columns:minmax(0,.93fr) minmax(0,1.07fr);gap:37px;align-items:start}
+.kb.pick #example figure{margin:0}.kb.pick #example figure img{display:block;width:100%;height:auto}.kb.pick #example .kb-title{font-size:28px;line-height:1.45}
+@media(max-width:810px){body.kb.pick .opening{grid-template-columns:1fr 73px;gap:10px;padding:22px 0 8px}.kb.pick .opening>div{display:contents}.kb.pick .opening .emblem{width:73px;grid-area:1/2/3;align-self:center;margin:0}.kb.pick .opening .kb-id{justify-content:flex-start;margin:0}.kb.pick .opening h1{grid-area:2/1;font-size:26px}.kb.pick .opening :is(.kb-lead,.kb-actions){grid-column:1/-1;margin:0}.kb.pick #example{padding-top:14px}.kb.pick #example .kb-split{display:block}.kb.pick #example .kb-title{font-size:22px}.kb.pick #example .kb-kicker{margin-bottom:7px}.kb.pick #example figure{margin:14px auto;max-width:510px}}
+</style>
+</head>
 <body class="kb pick">
   <a class="skip-link" href="#main">跳到正文</a>
 
@@ -29,10 +59,7 @@
 
   <main id="main">
     <!-- 01 HERO -->
-    <section class="kb-mast" id="top"><p class="kb-id">选读论文<small>Agent Skill</small></p>
- <h1 id="kb-title">做胸片研究，<br>为什么要读<em>森林</em>？</h1><p class="kb-lead">给出你读过的几篇论文和一个问题，看看下一篇值得读什么。下周再来，还可以沿着同一个问题找新进展。</p>
- <div class="kb-actions"><a href="#example" class="kb-go">对照读这两篇<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v15M4 11l6 6 6-6"/></svg></a><a class="kb-second" href="#quickstart">开始使用</a></div>
- <img src="brand/plane.webp" width="345" height="321" class="kb-mascot" alt=""></section><section id="example" class="kb-unit kb-rule">
+    <section class="opening" id="top"><div><img src="brand/plane.webp" width="345" height="321" class="kb-mascot emblem" alt=""><p class="kb-id">选读论文<small>Agent Skill</small></p></div><div><h1 id="kb-title">做胸片研究，为什么要读<em>森林</em>？</h1><p class="kb-lead">从读过的论文出发，找出下一篇值得读的研究。先看森林样地和医院胸片怎样检验同一个问题。</p><div class="kb-actions"><a href="#example" class="kb-go">对照两篇原文</a><a class="kb-second" href="#quickstart">开始使用</a></div></div></section><section id="example" class="kb-unit kb-rule">
   <div class="kb-split">
    <div>
     <p class="kb-kicker"><b>两篇原文</b>手选示例，网页不会发起检索。</p>
