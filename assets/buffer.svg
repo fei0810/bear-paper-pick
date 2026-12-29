@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="232" viewBox="0 0 420 232" role="img" aria-labelledby="t d">
+<title id="t">被隔开的训练样地</title><desc id="d">虚构的二十八个训练点中，圈内四个近邻被排除，圈外为保留点。菱形为测试点。</desc>
+<rect width="420" height="232" fill="#fff"/>
+<path d="M8 15V7H16M404 7H412V15M8 217V225H16M404 225H412V217" stroke="#7398c7" stroke-width="1.3" fill="none"/>
+<g fill="none" stroke="#cfdaea" stroke-width="1.5">
+<path d="M20 67Q89 -11 179 52T380 47 M23 92C131 -17 161 139 257 99S357 61 397 67 M27 114C131 1 160 168 271 115S341 82 399 85 M35 157C96 5 153 212 282 139S352 120 398 131 M41 179C112 71 157 229 290 163S360 154 393 175 M57 207C138 111 184 251 302 189T384 204"/>
+</g><circle cx="210" cy="112" r="66" fill="#fff5eb" fill-opacity=".8" stroke="#99420e" stroke-width="1.6" stroke-dasharray="6 4"/>
+<circle cx="52" cy="52" r="5.5" fill="#3866a5"/>
+<circle cx="117" cy="34" r="5.5" fill="#3866a5"/>
+<circle cx="151" cy="59" r="5.5" fill="#3866a5"/>
+<circle cx="209" cy="33" r="5.5" fill="#3866a5"/>
+<path d="M180 79l10 10m0-10-10 10" stroke="#99420e" stroke-width="2.6" />
+<circle cx="106" cy="67" r="5.5" fill="#3866a5"/>
+<path d="M235 79l10 10m0-10-10 10" stroke="#99420e" stroke-width="2.6" />
+<circle cx="278" cy="48" r="5.5" fill="#3866a5"/>
+<circle cx="306" cy="76" r="5.5" fill="#3866a5"/>
+<circle cx="350" cy="56" r="5.5" fill="#3866a5"/>
+<circle cx="384" cy="94" r="5.5" fill="#3866a5"/>
+<circle cx="48" cy="96" r="5.5" fill="#3866a5"/>
+<circle cx="92" cy="125" r="5.5" fill="#3866a5"/>
+<circle cx="68" cy="177" r="5.5" fill="#3866a5"/>
+<circle cx="134" cy="143" r="5.5" fill="#3866a5"/>
+<path d="M168 132l10 10m0-10-10 10" stroke="#99420e" stroke-width="2.6" />
+<circle cx="188" cy="188" r="5.5" fill="#3866a5"/>
+<path d="M231 127l10 10m0-10-10 10" stroke="#99420e" stroke-width="2.6" />
+<circle cx="285" cy="149" r="5.5" fill="#3866a5"/>
+<circle cx="317" cy="125" r="5.5" fill="#3866a5"/>
+<circle cx="363" cy="155" r="5.5" fill="#3866a5"/>
+<circle cx="366" cy="189" r="5.5" fill="#3866a5"/>
+<circle cx="256" cy="182" r="5.5" fill="#3866a5"/>
+<circle cx="308" cy="193" r="5.5" fill="#3866a5"/>
+<circle cx="108" cy="196" r="5.5" fill="#3866a5"/>
+<circle cx="154" cy="194" r="5.5" fill="#3866a5"/>
+<circle cx="223" cy="202" r="5.5" fill="#3866a5"/>
+<circle cx="31" cy="144" r="5.5" fill="#3866a5"/>
+<path d="M210 102l10 10-10 10-10-10Z" fill="#f27321" stroke="#99420e" stroke-width="2"/>
+</svg>

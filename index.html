@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Bear Paper Pick v1.10.0｜持续追踪你的研究方向</title>
+  <meta name="description" content="给几篇种子论文和研究方向，让你的 Agent 持续生成可复查的四层阅读清单、摘要依据、BibTeX 与跨期已推记录。纯 Python 标准库、零第三方依赖、本地优先。">
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("bpp-theme");
+        var dark = saved === "dark";
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+      } catch (e) {
+        document.documentElement.dataset.theme = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="./site.css">
+<link rel="stylesheet" href="brand/tokens.css"><link rel="stylesheet" href="brand/brand.css"><link rel="stylesheet" href="brand/pick.css">
+ <noscript><style>.kb.pick .wb-inspector-slot{display:block}.kb.pick .wb-mode-toggle,.kb.pick .kb-layers,.kb.pick .kb-appearance{display:none}body.kb button:not(#toggle-word-inline),.kb [role=tablist],.kb .kb-js{display:none!important}.kb #toggle-word-inline{pointer-events:none;display:inline;padding:0;border:0}.kb .prompt-pre.is-collapsed{max-height:none}.kb .kb-fallback{display:block}</style></noscript>
+ <link rel="canonical" href="https://kaopubear.top/bear-paper-pick/"><meta property="og:title" content="Bear Paper Pick｜从读过的论文，找下一篇值得读的"><meta property="og:description" content="用两篇公开论文对照读法，看看从别的领域能学到什么。"></head>
+<body class="kb pick">
+  <a class="skip-link" href="#main">跳到正文</a>
+
+  <header class="kb-header" id="kb-home"><div class="kb-nav"><a class="kb-sign" href="#top"><span>Bear Paper Pick</span></a><nav aria-label="页面导航"><a href="#workbench">读清单</a><a href="#workflow">每周追更</a><a href="#quickstart">安装</a><a href="#cost">费用</a></nav><a class="kb-git" href="https://github.com/fei0810/bear-paper-pick">GitHub <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16 16 4M5 4h11v11"/></svg></a></div></header>
+
+  <main id="main">
+    <!-- 01 HERO -->
+    <section class="kb-mast" id="top"><p class="kb-id">选读论文<small>Agent Skill</small></p>
+ <h1 id="kb-title">做胸片研究，<br>为什么要读<em>森林</em>？</h1><p class="kb-lead">给出你读过的几篇论文和一个问题，看看下一篇值得读什么。下周再来，还可以沿着同一个问题找新进展。</p>
+ <div class="kb-actions"><a href="#example" class="kb-go">对照读这两篇<svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v15M4 11l6 6 6-6"/></svg></a><a class="kb-second" href="#quickstart">开始使用</a></div>
+ <img src="brand/plane.webp" width="345" height="321" class="kb-mascot" alt=""></section><section id="example" class="kb-unit kb-rule">
+  <div class="kb-split">
+   <div>
+    <p class="kb-kicker"><b>两篇原文</b>手选示例，网页不会发起检索。</p>
+    <h2 class="kb-title">换个地方，模型还准吗？</h2>
+    <div class="read-switch" role="group" aria-label="对照两项研究" hidden>
+     <button class="kb-tab" aria-controls="forest" aria-pressed="true">森林样地</button>
+     <button class="kb-tab" aria-controls="hospital" aria-pressed="false">医院胸片</button>
+    </div>
+    <div aria-live="polite" id="kb-read">
+     <p id="forest">Ploton 等人在测试点周围画了一个圈，把圈内的样地从训练集中去掉。把圈画大一些，再看模型预测森林生物量的表现怎么变。<a href="https://www.nature.com/articles/s41467-020-18321-y#Fig3">看原文图三 ↗</a></p>
+     <p id="hospital">换一批病人和换一家医院，考验的是同一件事吗？Zech 等人把院内和院外测试分开比较。可以借用划分训练集的思路，医院之间的差异还要另查。<a href="https://journals.plos.org/plosmedicine/article?id=10.1371/journal.pmed.1002683">读胸片研究 ↗</a></p>
+    </div>
+   </div>
+   <div>
+    <figure id="plot"><img src="assets/buffer.svg" width="420" height="232" alt="中间的菱形是测试点，圈内四个近邻被排除，圈外二十四个蓝点用来训练。"><figcaption>样地位置为示意。菱形是测试点，叉号是排除的近邻。</figcaption></figure>
+    <figure id="wards"><div class="study-row"><span>训练集</span><span>测试集</span></div><div class="study-row"><b>甲医院</b><b>甲医院的新病人</b></div><div class="study-row"><b>甲医院</b><b>乙医院的病人</b></div><figcaption>两种划分方式的示意。医院代号为虚构，未展示模型得分。</figcaption></figure>
+   </div>
+  </div>
+  <div class="kb-ask"><p id="question">用 Bear Paper Pick，从 Ploton 等人（10.1038/s41467-020-18321-y）和 Zech 等人（10.1371/journal.pmed.1002683）的两篇论文出发，找讨论模型跨地点验证的研究。说清楚训练集和测试集怎么划分，哪些做法能借用，哪些条件不同。</p><button class="kb-button" data-copy-target="question">复制提问</button></div>
+  <p class="kb-caption">提问中已包含两篇原文的 DOI。<a href="https://doi.org/10.1038/s41467-020-18321-y">10.1038/s41467-020-18321-y</a>　<a href="https://doi.org/10.1371/journal.pmed.1002683">10.1371/journal.pmed.1002683</a></p>
+ </section>
+ <section id="workbench" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <p class="kb-kicker"><b>另一份清单</b>以下五篇材料科学论文、DOI 和核验结果均为虚构。</p>
+          <p class="kb-pick-lead">假设你在找晶体生成的新方法。一篇检查训练数据是否泄漏的文章也入选了。读读摘要，看看它为什么被归入相邻启发。</p>
+        </div>
+
+        <div class="workbench" aria-label="四层阅读清单交互工作台">
+          <div class="wb-toolbar">
+            <div class="wb-tabs" role="tablist" aria-label="按阅读层筛选">
+              <button type="button" role="tab" class="wb-tab is-active" data-filter="all" aria-selected="true">全部 <span class="tab-count mono">5</span></button>
+              <button type="button" role="tab" class="wb-tab" data-filter="core" aria-selected="false">01 核心近邻 <span class="tab-count mono">1</span></button>
+              <button type="button" role="tab" class="wb-tab" data-filter="adjacent" aria-selected="false">02 相邻启发 <span class="tab-count mono">2</span></button>
+              <button type="button" role="tab" class="wb-tab" data-filter="cross_domain" aria-selected="false">03 跨域同构 <span class="tab-count mono">1</span></button>
+              <button type="button" role="tab" class="wb-tab" data-filter="canonical" aria-selected="false">04 经典回溯 <span class="tab-count mono">1</span></button>
+            </div>
+            <div class="wb-mode-toggle" role="group" aria-label="运行态对照">
+              <button type="button" class="mode-btn is-active" data-mode="jev" aria-pressed="true">看筛选示例</button>
+              <button type="button" class="mode-btn" data-mode="basic" aria-pressed="false">没有密钥时</button>
+            </div>
+          </div>
+
+          <div id="wb-mode-banner" class="wb-mode-banner" hidden>
+            <div class="mode-banner-grid">
+              <div class="mode-case">
+                <span class="status-badge status-err">✕ 没有配置密钥</span>
+                <p>运行 <code>sift.py screen</code> 直接以退出码 <span class="mono">64</span> 阻断，并提示两条合规路径：配置决策 API 密钥，或由用户显式确认基础模式。<strong>程序会等你选择。</strong></p>
+              </div>
+              <div class="mode-case">
+                <span class="status-badge status-warn">! 显式指定 --mode basic --reason</span>
+                <p>仅在用户主动选择并写明原因时生成基础清单；产物首屏醒目标注“未调用决策模型”，与校准筛选结果严格区分。</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="wb-body">
+            <div class="wb-list" id="wb-list" aria-label="示例候选列表">
+              <p class="wb-noscript-note">已为你展开一条完整示例；开启 JavaScript 后可按四层切换、对照模式并一键复制 BibTeX。</p>
+            </div>
+
+            <div class="wb-inspector-slot" id="wb-inspector-slot">
+              <article class="wb-inspector" id="wb-inspector" aria-live="polite">
+                <div class="insp-top">
+                  <span class="layer-chip layer-adjacent">02 ◐ 相邻启发</span>
+                  <span class="insp-type mono">proceedings-article · 2026-08-18</span>
+                </div>
+                <h3 class="insp-title">Auditing Data Contamination in Synthetic Crystal Generation Benchmarks</h3>
+                <p class="insp-venue">Proceedings of the Example Conference on Scientific ML · <code>DOI: 10.0000/example.2026.02</code></p>
+                <div class="insp-score-row">
+                  <span class="mono">研究匹配分：0.86</span>
+                  <span class="insp-disclaimer">匹配分不代表科学质量</span>
+                </div>
+
+                <div class="insp-block">
+                  <h4>摘要依据（示意）</h4>
+                  <blockquote class="insp-quote">“We evaluate three widely used stability benchmarks and identify substantial overlap between test compositions and public pretraining splits.”</blockquote>
+                </div>
+
+                <div class="insp-block insp-note-box">
+                  <div class="insp-note-head">
+                    <span class="status-badge status-warn">! Agent 调整分层</span>
+                    <span class="mono note-field">screening_note</span>
+                  </div>
+                  <p><strong>Jev 建议：</strong>核心近邻 → <strong>最终采用：</strong>相邻启发。该工作审计既有基准的数据泄漏，未提出新的晶体生成方法；按画像准则调至相邻启发，避免挤占核心方法名额。</p>
+                </div>
+
+                <div class="insp-block">
+                  <h4>核验与状态（相互独立）</h4>
+                  <div class="insp-badges">
+                    <span class="status-badge status-ok">✓ Crossref 完整日期 (2026-08-18)</span>
+                    <span class="status-badge status-ok">✓ claim-audit: ok（摘要范围未发现夸大）</span>
+                    <span class="status-badge status-neutral">会议论文与期刊同列正式发表</span>
+                  </div>
+                </div>
+
+                <div class="insp-block">
+                  <div class="bib-head">
+                    <h4>references.bib（示意）</h4>
+                    <span class="mono bib-kind">@inproceedings</span>
+                  </div>
+                  <pre class="code-box"><code>@inproceedings{ExampleAuthor2026Audit,
+  title     = {Auditing Data Contamination in Synthetic Crystal Generation Benchmarks},
+  author    = {Example, A. and Researcher, B.},
+  booktitle = {Proceedings of the Example Conference on Scientific ML},
+  year      = {2026},
+  doi       = {10.0000/example.2026.02}
+}</code></pre>
+                </div>
+              </article>
+            </div>
+          </div>
+
+          <p class="wb-footnote" id="wb-status" aria-live="polite">当前显示 5 条虚构示例（含 1 条 Agent 调整分层、1 条 <code>claim-audit</code> 存疑示例）。证据不足时，允许某一层缺额，不凑无关论文。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 03 STATEFUL TRACKING & WEEKLY RETENTION -->
+    <div class="kb-unit"><details class="kb-layers"><summary>四层清单各自选什么？</summary><aside class="hero-specimen" aria-label="四层清单预览（虚构示意）">
+          <div class="specimen-head">
+            <span class="specimen-title">本期四层阅读清单</span>
+            <span class="specimen-tag mono">虚构示意</span>
+          </div>
+          <p class="specimen-meta">种子锚点 → 研究画像绑定 → <code>digest.md</code> + <code>references.bib</code></p>
+          <div class="specimen-layers">
+            <button type="button" class="specimen-row layer-core" data-jump-layer="core">
+              <span class="layer-num mono">01</span>
+              <span class="layer-name">核心近邻</span>
+              <span class="layer-desc">直接推进核心方法或基线</span>
+              <span class="layer-arrow" aria-hidden="true">→</span>
+            </button>
+            <button type="button" class="specimen-row layer-adjacent" data-jump-layer="adjacent">
+              <span class="layer-num mono">02</span>
+              <span class="layer-name">相邻启发</span>
+              <span class="layer-desc">含 Agent 改判与基准审计</span>
+              <span class="layer-arrow" aria-hidden="true">→</span>
+            </button>
+            <button type="button" class="specimen-row layer-cross" data-jump-layer="cross_domain">
+              <span class="layer-num mono">03</span>
+              <span class="layer-name">跨域同构</span>
+              <span class="layer-desc">写明迁移结构与适用边界</span>
+              <span class="layer-arrow" aria-hidden="true">→</span>
+            </button>
+            <button type="button" class="specimen-row layer-canonical" data-jump-layer="canonical">
+              <span class="layer-num mono">04</span>
+              <span class="layer-name">经典回溯</span>
+              <span class="layer-desc">引用关系与历史脉络依据</span>
+              <span class="layer-arrow" aria-hidden="true">→</span>
+            </button>
+          </div>
+          <div class="specimen-highlight">
+            <div class="highlight-badges">
+              <span class="status-badge status-ok">✓ 摘要范围检查无夸大</span>
+              <span class="status-badge status-warn">! Agent 调整分层</span>
+            </div>
+            <p class="highlight-note">匹配分仅衡量研究匹配，不代表科学质量。尚无独立研究者盲评比较 Jev 和基础筛选。</p>
+          </div>
+        </aside></details></div><div class="container hero-baseline">
+        <span class="baseline-dot" aria-hidden="true"></span>
+        <span class="baseline-text">一次 Codex CLI <code class="inline-code">0.180.0</code> 材料科学研究线验收中，<span class="mono">248</span> 篇候选入池、<span class="mono">225</span> 篇完成 OpenRouter <code class="inline-code">liquid/d1.3-ultra</code> 筛选（筛选阶段耗时 <span class="mono">30.6s</span>，实付 <span class="mono">$0.0144</span>），<span class="mono">11/11</span> <code class="inline-code">claim-audit: ok</code>。</span>
+        <a href="#verification" class="text-link baseline-link">查看验证边界</a>
+      </div>
+    <section id="workflow" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>下周更新，哪些文章已经读过？</h2>
+          <p class="section-lead">研究方向、候选论文和已推荐记录都留在你的项目目录里。继续同一个课题时，先看上次读到了哪里。</p>
+        </div>
+
+        <details class="cli-details"><summary>每期选文时，程序会检查什么？</summary>
+ <p>程序先按已确认的种子和研究方向筛选候选，排除已经推荐的论文。主流程用 Jev 评估相关程度，默认每次最多处理 300 篇新候选，复用缓存的论文不占这份额度。某一层没有合适的论文，就留空。</p>
+ <p>Agent 改动分层或采用未经评估的条目时，要在 <code>screening_note</code> 里说明原因。交付时再核对出版日期和版本。可选的 <code>--audit-claims</code> 检查推荐理由有没有超出摘要提供的信息。</p></details><div class="retention-strip" aria-label="周更留存四件套">
+          <div class="retention-item">
+            <span class="ret-num mono">01</span>
+            <h3>回看上期</h3>
+            <p><code>--lookback-days</code> 与推荐抓数 <code>--since</code> 重叠，防上游入库滞后漏文。</p>
+          </div>
+          <div class="retention-item">
+            <span class="ret-num mono">02</span>
+            <h3>先预览再归档</h3>
+            <p><code>pool archive --dry-run</code> 先预览再清理，保护多通道与未评估候选。</p>
+          </div>
+          <div class="retention-item">
+            <span class="ret-num mono">03</span>
+            <h3>预印本转正提醒</h3>
+            <p>自动核查 Crossref <code>has-preprint</code>，在 <code>review.md</code> 提示往期已读预印本发表。</p>
+          </div>
+          <div class="retention-item">
+            <span class="ret-num mono">04</span>
+            <h3>同时跟进多个方向</h3>
+            <p><code>sift.py status --root</code> 在本地汇总各个研究方向的进度和待评估数量。</p>
+          </div>
+        </div>
+
+        <details class="cli-details">
+          <summary>展开周更常用维护命令</summary>
+          <pre class="code-box"><code># 文件路径和日期仅作示例。请先备份画像，再更新日期。
+python3 -I scripts/profile_snapshot.py update profile_snapshot.json --recent-since 2026-10-01 --lookback-days 14
+
+# 零网络一屏体检多条研究线（含建议重叠抓数 --since）
+python3 -I scripts/sift.py status --root ./bear-paper-pick-data
+
+# 仅对新增或变更候选消耗配额，并复用当前画像有效缓存
+python3 -I scripts/sift.py screen --pool candidates.json --profile profile_snapshot.json --out review/next --fresh
+
+# 预览清理已推与已判排除候选（保护多通道与未评估项）
+python3 -I scripts/fetch.py pool archive candidates.json --exclude-from review/next/screening.json --dry-run</code></pre>
+        </details>
+      </div>
+    </section>
+
+    <!-- 04 QUICKSTART & FAMILY BOUNDARY -->
+    <section id="quickstart" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>怎样拿到第一份清单？</h2>
+          <p class="section-lead">目标环境 Python 3.12+，全部脚本只依赖标准库并兼容 <code>python3 -I</code> 隔离运行。开发仓负责维护工具，研究数据保存在你自己的项目目录。</p>
+        </div>
+
+        <div class="qs-grid">
+          <ol class="runbook">
+            <li class="runbook-step">
+              <div class="step-num mono">1</div>
+              <div class="step-body">
+                <h3>取得 Skill（源码或固定发行包）</h3>
+                <p>从 <a class="text-link" href="https://github.com/fei0810/bear-paper-pick/releases/tag/v1.10.0" target="_blank" rel="noopener noreferrer">v1.10.0 Release</a> 下载 29 文件运行包，或克隆仓库：</p>
+                <div class="code-wrap">
+                  <button type="button" class="copy-btn" data-copy-target="cmd-clone">复制</button>
+                  <pre class="code-box"><code id="cmd-clone">git clone https://github.com/fei0810/bear-paper-pick.git
+cd bear-paper-pick
+git rev-parse HEAD</code></pre>
+                </div>
+                <p class="step-hint">常用安装目录：Claude Code <code>~/.claude/skills/bear-paper-pick/</code>，Codex <code>~/.codex/skills/bear-paper-pick/</code>。</p>
+              </div>
+            </li>
+
+            <li class="runbook-step">
+              <div class="step-num mono">2</div>
+              <div class="step-body">
+                <h3>配置筛选服务，在本地检查</h3>
+                <p>仅首次创建配置时，将 <code>.env.example</code> 另存为 <code>.env</code>。已有配置请保留，填入 <code>OPENROUTER_API_KEY</code>（主推单密钥 <code>liquid/d1.3-ultra</code>），再执行：</p>
+                <div class="code-wrap">
+                  <button type="button" class="copy-btn" data-copy-target="cmd-status">复制</button>
+                  <pre class="code-box"><code id="cmd-status">python3 -I scripts/sift.py status</code></pre>
+                </div>
+                <p class="step-hint">可用 <code>BEAR_PAPER_PICK_ENV_FILE</code> 指向仓库外配置文件；多密钥并存须显式设 <code>JEV_PROVIDER</code>。</p>
+              </div>
+            </li>
+
+            <li class="runbook-step">
+              <div class="step-num mono">3</div>
+              <div class="step-body">
+                <h3>直接用自然语言启动你的研究线</h3>
+                <p>在 Claude Code、Codex 或其他支持 Skill 的 Agent 中发送：</p>
+                <div class="code-wrap">
+                  <button type="button" class="copy-btn" data-copy-target="cmd-prompt">复制</button>
+                  <pre class="code-box prompt-box"><code id="cmd-prompt">用 Bear Paper Pick，以我提供的两篇种子建立研究线，关注我指定的问题和方法，启用 Jev，生成第一期四层阅读清单。数据放在我指定的项目目录；候选不足时说明缺额。</code></pre>
+                </div>
+              </div>
+            </li>
+          </ol>
+
+          <aside class="workspace-aside" aria-label="本地目录隔离与交付产物">
+            <h3>清单和记录放在哪里？</h3>
+            <p class="aside-desc">把研究数据保存在安装目录外，升级前备份项目目录。</p>
+            <div class="tree-box mono">
+              <div class="tree-group">
+                <div class="tree-title">bear-paper-pick/ <span class="tree-note">只读运行包</span></div>
+                <div class="tree-line">├── SKILL.md · references/</div>
+                <div class="tree-line">└── scripts/sift.py · fetch.py</div>
+              </div>
+              <div class="tree-divider"></div>
+              <div class="tree-group">
+                <div class="tree-title">你的研究项目/bear-paper-pick-data/</div>
+                <div class="tree-line">├── profile_snapshot.json <span class="tree-note">画像规则</span></div>
+                <div class="tree-line">├── seeds.txt <span class="tree-note">已确认种子</span></div>
+                <div class="tree-line">├── seen.json <span class="tree-note">幂等已推与反馈</span></div>
+                <div class="tree-line">└── digest/&lt;期次&gt;/</div>
+                <div class="tree-line indent">├── digest.md <span class="tree-note">四层阅读清单</span></div>
+                <div class="tree-line indent">├── references.bib <span class="tree-note">核验书目</span></div>
+                <div class="tree-line indent">└── claim-audit.json <span class="tree-note">可选探针</span></div>
+              </div>
+            </div>
+            <div class="aside-callout">
+              <p><strong>外部检索如何接入？</strong>把外部工具找到的 DOI 或 OpenAlex W 号列成文件，经 <code>fetch.py work --from-file</code> 核验后统一入池。</p>
+            </div>
+          </aside>
+        </div>
+
+        <div class="family-rail" aria-label="bear-* 技能家族松耦合边界">
+          <div class="rail-node">
+            <span class="rail-role">入门与查重</span>
+            <p><strong>bear-onboard</strong> / <strong>bear-scoop</strong></p>
+            <span class="rail-desc">还没有种子论文时，先了解领域或查找相近课题。</span>
+          </div>
+          <span class="rail-arrow" aria-hidden="true">→</span>
+          <div class="rail-node is-current">
+            <span class="rail-role">持续选文</span>
+            <p><strong>Bear Paper Pick v1.10.0</strong></p>
+            <span class="rail-desc">从已读论文出发，每周更新清单并保留已选记录。</span>
+          </div>
+          <span class="rail-arrow" aria-hidden="true">→</span>
+          <div class="rail-node">
+            <span class="rail-role">深入核查</span>
+            <p><strong>bear-paper-evolve</strong> / <strong>bear-crosscheck</strong></p>
+            <span class="rail-desc">对筛出的重点论文追踪改稿差异或核查数据分母</span>
+          </div>
+        </div>
+        <p class="family-note">与 <code>bear-*</code> 家族仅保持文档层面松耦合互指，零运行依赖，无需安装其他技能即可独立运行。</p>
+      </div>
+    </section>
+
+    <!-- 05 COST, PRIVACY & VERIFICATION -->
+    <section id="cost" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2>筛选要花多少钱？</h2>
+          <p class="section-lead">需要使用自己的 API 密钥。下表采用 1.10.0 文档的估算，每篇约 1,700 个输入 token。实际费用以所选服务商账单为准。</p>
+        </div>
+
+        <div class="dual-ledger">
+          <div class="cost-panel">
+            <h3>选一项服务，查看对应配置</h3>
+            <table class="cost-table">
+              <thead>
+                <tr>
+                  <th scope="col">路由</th>
+                  <th scope="col">默认模型</th>
+                  <th scope="col">300 篇常规估算</th>
+                  <th scope="col">定位</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr class="provider-row is-selected" data-provider="openrouter" tabindex="0">
+                  <td data-label="路由"><strong>OpenRouter</strong></td>
+                  <td data-label="模型" class="mono">liquid/d1.3-ultra</td>
+                  <td data-label="300 篇估算" class="mono">约 $0.02</td>
+                  <td data-label="定位">主推单密钥</td>
+                </tr>
+                <tr class="provider-row" data-provider="gemini" tabindex="0">
+                  <td data-label="路由"><strong>Google</strong></td>
+                  <td data-label="模型" class="mono">gemini-decision-2</td>
+                  <td data-label="300 篇估算" class="mono">约 $0.055</td>
+                  <td data-label="定位">高精度备选</td>
+                </tr>
+                <tr class="provider-row" data-provider="liquid" tabindex="0">
+                  <td data-label="路由"><strong>Liquid</strong></td>
+                  <td data-label="模型" class="mono">d1-ultra</td>
+                  <td data-label="300 篇估算" class="mono">按官方定价</td>
+                  <td data-label="定位">直连调用</td>
+                </tr>
+                <tr class="provider-row" data-provider="typesafe" tabindex="0">
+                  <td data-label="路由"><strong>TypeSafe</strong></td>
+                  <td data-label="模型" class="mono">jev-1.13.0</td>
+                  <td data-label="300 篇估算" class="mono">按官方定价</td>
+                  <td data-label="定位">历史兼容</td>
+                </tr>
+              </tbody>
+            </table>
+
+            <div class="env-preview">
+              <div class="bib-head">
+                <span class="mono" id="env-caption">当前预览：OpenRouter（推荐）</span>
+                <button type="button" class="copy-btn" data-copy-target="env-snippet">复制 .env</button>
+              </div>
+              <pre class="code-box"><code id="env-snippet">JEV_PROVIDER=openrouter
+OPENROUTER_API_KEY=your_openrouter_key_here</code></pre>
+            </div>
+            <p class="cost-footnote">估算仅指模型筛选阶段，不含宿主 Agent、检索服务及可选 <code>--audit-claims</code> 费用。从旧 <code>.env</code> 切至非 <code>typesafe</code> 路由时，须清空遗留的裸 <code>JEV_MODEL=jev-*</code>（程序会自动拦截串号）。</p>
+            <p class="privacy-box"><strong>哪些信息会发给服务商？ </strong>配置完成即启用任务内自动调用。启用模型筛选时，公开论文题名、DOI、年份、刊名、英文摘要以及研究画像方向描述会发送至所选服务商；画像可能透露研究意图。公开摘要与元数据均不是全文证据。</p>
+          </div>
+
+          <div id="verification" class="verify-panel">
+            <h3>这些结果能说明什么？</h3>
+            <p>1.10.0 在 macOS 做过离线测试和一次材料科学选文。清单是否有用，仍要由读者判断。不同研究方向、检索来源和输入长度都会影响结果。</p><p><a class="text-link" href="https://github.com/fei0810/bear-paper-pick/blob/main/CHANGELOG.md">查看版本记录 ↗</a></p><div class="verify-group verify-pending">
+              <h4><span class="status-badge status-neutral">○ 尚未验证</span></h4>
+              <ul class="verify-list">
+                <li>原生 Anthropic 模型驱动的 Claude Code 会话。</li>
+                <li>Windows 平台端到端验收（当前要求串行写状态）。</li>
+                <li>多周连续日常追更留存统计。</li>
+              </ul>
+            </div>
+            <div class="verify-caveat">
+              <strong>能力边界声明：</strong>排序匹配分只描述研究匹配度，不代表科学质量或未经评估的效果收益。<strong>尚无独立研究者盲评比较 Jev 和基础筛选。</strong><code>--audit-claims</code> 仅提示摘要字面范围外的夸大风险，不替代全文核查。
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main><div class="kb-appearance">阅读配色<button id="theme-toggle" class="icon-btn" type="button" aria-label="切换浅色或深色主题" title="切换主题">
+          <span class="theme-label">深色</span>
+        </button><a href="https://kaopubear.top/">思考问题的熊</a></div>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <strong>Bear Paper Pick</strong> <span class="mono">v1.10.0</span> · Apache License 2.0
+        <p class="footer-note">项目源码按 Apache 2.0 许可分发。小熊插画由思考问题的熊提供，单独保留权利。</p>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/fei0810/bear-paper-pick" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
+        <a href="https://github.com/fei0810/bear-paper-pick/releases/tag/v1.10.0" target="_blank" rel="noopener noreferrer">v1.10.0 Release</a>
+        <a href="https://github.com/fei0810/bear-paper-pick/blob/main/README.md" target="_blank" rel="noopener noreferrer">README</a>
+        <a href="https://github.com/fei0810/bear-paper-pick/blob/main/docs/PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私与配置</a>
+        <a href="https://github.com/fei0810/bear-paper-pick/blob/main/docs/ACCEPTANCE.md" target="_blank" rel="noopener noreferrer">验收记录</a>
+        <a href="https://github.com/fei0810/bear-paper-pick/blob/main/docs/DEVELOPMENT.md" target="_blank" rel="noopener noreferrer">开发状态</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./site.js" defer></script>
+</body>
+</html>

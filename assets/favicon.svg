@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <style>
+    .bg { fill: #214E95; }
+    .fg { fill: #FFFFFF; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #A7C8F4; }
+      .fg { fill: #111614; }
+    }
+  </style>
+  <rect class="bg" width="32" height="32" rx="7"/>
+  <circle class="fg" cx="10.2" cy="9.6" r="3.1"/>
+  <circle class="fg" cx="21.8" cy="9.6" r="3.1"/>
+  <path class="fg" d="M8 11.2h11.6L24 15.6V24a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V11.2Z"/>
+  <path class="bg" d="M19.2 11.2v4.6h4.8l-4.8-4.6Z" opacity=".28"/>
+  <rect class="bg" x="11.5" y="18.2" width="9" height="1.6" rx=".8"/>
+  <rect class="bg" x="11.5" y="21.4" width="6" height="1.6" rx=".8"/>
+</svg>
